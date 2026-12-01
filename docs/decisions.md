@@ -18,10 +18,12 @@ Only what is easy to see in the code now. Entries grow over time. Context:
 ### Private configuration file read in SetServices
 - Pattern: the component loads `ACHEM_GridComp.rc` itself with `ESMF_ConfigLoadFile`, not through MAPL resource keys (`ACHEM_GridCompMod.F90`, SetServices). [Verified]
 - Likely reason: older component style, cloned from MAM in 2012 (`ACHEM_GridCompMod.F90`, `REVISION HISTORY`). [Inferred]
+- MAPL3 port: the same keys are read from the component's own configuration (`ACHEM_GridComp.yaml`) with `MAPL_GridCompGetResource` (`../mapl3-porting-notes.md`, decision 2). [Verified]
 
 ### Tracers kept in the internal state, named with the component prefix
 - Pattern: species are internal specs named `ACHEM::<species>`, friendly to Dynamics, Turbulence, Moist and (some) MAM; the parent renames them on connection to MAM and MATRIX (`ACHEM_GridCompMod.F90`, SetServices; `GEOS_ChemGridComp.F90`, SetServices). [Verified]
 - Likely reason: Dynamics, Turbulence and Moist handle these as friendly tracers without knowing the species. [Inferred]
+- MAPL3 port: plain names (`VOC`, `SO2`, ...) subscribed to the `TRADV`, `TRDIFF` and `MTR` services instead of `FRIENDLYTO` (`../mapl3-porting-notes.md`, decisions 3 and 4). [Verified]
 
 ### Gas-phase chemistry by a KPP-generated integrator
 - Pattern: the sulfur and ammonia gas scheme is defined in `kpp/gas/kpp_achem_gas.eqn` and `.spc` and compiled from the generated Fortran; `gas_chemistry` calls it (`CMakeLists.txt`, `srcs`; `ACHEM_GridCompMod.F90`, `gas_chemistry`). [Verified]

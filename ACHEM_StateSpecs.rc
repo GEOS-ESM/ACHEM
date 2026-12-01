@@ -1,0 +1,176 @@
+schema_version: 2.0.0
+component: ACHEM
+
+# Generated from the MAPL2 MAPL_Add*Spec calls in SetServices and the export
+# table of ACHEM_Registry.rc (develop @ 5c68761), in their order.
+#
+# From MAPL2: the if blocks on the switches -> COND (self%mam_chem,
+# self%voc_chem, self%ocs_chem, read in SetServices before the includes);
+# MAPL_RestartSkip -> SKIP; internals get FILL 0.0 (MAPL2 zero-filled
+# internals, MAPL3 does not); the internals' FRIENDLYTO
+# ('DYNAMICS:TURBULENCE:MOIST[:MAM]') -> service subscriptions in SetServices
+# (TRADV, TRDIFF, MTR; no MAM, not ported); ADD2EXPORT kept. The internals
+# lose MAPL2's 'ACHEM::' prefix (porting notes, decision 3).
+#
+# OH is an import twice (with mam_chem, or with voc_chem alone) and an export
+# twice, as in MAPL2; at most one of each pair exists.
+
+category: IMPORT
+#--------------------------------------------------------------------------------------------------------------------------------
+ NAME                  | UNITS      | DIMS | VLOC | RESTART | COND                                    | LONG NAME
+#--------------------------------------------------------------------------------------------------------------------------------
+ AIRDENS               | kg m-3     | xyz  | C    |         |                                         | Air density
+ DELP                  | Pa         | xyz  | C    |         |                                         | Pressure Thickness
+ PLE                   | Pa         | xyz  | E    |         |                                         | Edge pressure
+ T                     | K          | xyz  | C    |         |                                         | Air Temperature (from Dynamics)
+ AREA                  | m2         | xy   | N    |         | self%mam_chem                           | Cell area
+ ZLE                   | m          | xyz  | E    |         | self%mam_chem                           | Edge heights
+ QLTOT                 | kg kg-1    | xyz  | C    |         | self%mam_chem                           | Mass fraction of cloud liquid water
+ FCLD                  | 1          | xyz  | C    |         | self%mam_chem                           | Cloud fraction for radiation
+ U10N                  | m s-1      | xy   | N    |         | self%mam_chem                           | Equivalent neutral 10 meter eastward wind
+ V10N                  | m s-1      | xy   | N    |         | self%mam_chem                           | Equivalent neutral 10 meter northward wind
+ FROCEAN               | 1          | xy   | N    |         | self%mam_chem                           | Fraction of ocean
+ LWI                   | 1          | xy   | N    |         | self%mam_chem                           | Land-water-ice flags
+ USTAR                 | m s-1      | xy   | N    |         | self%mam_chem                           | Surface (friction) velocity scale
+ SH                    | W/m2       | xy   | N    |         | self%mam_chem                           | Sensible heat flux
+ Z0H                   | m          | xy   | N    |         | self%mam_chem                           | Surface roughness for heat
+ ZPBL                  | m          | xy   | N    |         | self%mam_chem                           | Height of PBL
+ TS                    | K          | xy   | N    |         | self%mam_chem                           | Surface skin temperature
+ H2O2                  | mol mol-1  | xyz  | C    |         | self%mam_chem                           | Hydrogen peroxide (H2O2)
+ OH                    | mol mol-1  | xyz  | C    | SKIP    | self%mam_chem                           | Hydroxyl radical (OH)
+ NO3                   | mol mol-1  | xyz  | C    | SKIP    | self%mam_chem                           | Nitrogen trixide (NO3)
+ O3                    | kg kg-1    | xyz  | C    | SKIP    | self%mam_chem                           | Ozone (mass mixing ratio)
+ DMS_CONC_OCEAN        | nmol L-1-1 | xy   | N    | SKIP    | self%mam_chem                           | Surface seawater concentration of DMS
+ SO2_EMIS_FIRES        | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from biomass burning
+ SO2_EMIS_NONENERGY    | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from non-energy sectors
+ SO2_EMIS_ENERGY       | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from energy sector
+ SO2_EMIS_SHIPPING     | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from shipping sector
+ SO2_EMIS_AIRCRAFT_LTO | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from aviation (LTO layer)
+ SO2_EMIS_AIRCRAFT_CDS | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from aviation (CDS layer)
+ SO2_EMIS_AIRCRAFT_CRS | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | SO2 emissions from aviation (CRS layer)
+ NH3_EMIS              | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | NH3 emissions - all sectors excluding biomass burning
+ NH3_EMIS_FIRE         | kg m-2 s-1 | xy   | N    | SKIP    | self%mam_chem                           | NH3 emissions - biomass burning
+ SOAG_EMIS             | m-2 s-1    | xy   | N    | SKIP    | self%mam_chem                           | SOA(gas) surface emissions
+ OH                    | mol mol-1  | xyz  | C    | SKIP    | self%voc_chem .and. .not. self%mam_chem | Hydroxyl radical (OH)
+ CO_BIOMASS_VOC        | kg m-2 s-1 | xy   | N    | SKIP    | self%voc_chem                           | CO Biomass Burning Emissions
+ CO_BF_VOC             | kg m-2 s-1 | xy   | N    | SKIP    | self%voc_chem                           | CO Biofuel Emissions
+ CO_FS_VOC             | kg m-2 s-1 | xy   | N    | SKIP    | self%voc_chem                           | CO Fossil Fuel Emissions
+ TROPP                 | Pa         | xy   | N    |         | self%ocs_chem                           | Tropopause pressure based on blended estimate
+ OHSTRAT               | mol mol-1  | xyz  | C    |         | self%ocs_chem                           | Hydroxyl radical
+ O3P                   | mol mol-1  | xyz  | C    |         | self%ocs_chem                           | O triplet P
+ OCS_JRATE             | s-1        | xyz  | C    |         | self%ocs_chem                           | OCS photolysis rates
+
+category: EXPORT
+#--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ NAME                   | UNITS         | DIMS | VLOC | COND                                    | LONG NAME
+#--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ OH                     | mol mol-1     | xyz  | C    | self%mam_chem                           | OH with imposed diurnal cycle
+ NO3                    | mol mol-1     | xyz  | C    | self%mam_chem                           | NO3 with imposed diurnal cycle
+ EMIS_S_DMS             | kg m-2 s-1    | xy   | N    | self%mam_chem                           | DMS emissions in kg-S m-2 s-1
+ EMIS_S_SO2             | kg m-2 s-1    | xy   | N    | self%mam_chem                           | SO2 emissions in kg-S m-2 s-1
+ EMIS_DMS               | kg m-2 s-1    | xy   | N    | self%mam_chem                           | DMS emissions
+ EMIS_SO2               | kg m-2 s-1    | xy   | N    | self%mam_chem                           | SO2 emissions from biomass burning and anthropogenic sources
+ EMIS_SO2_EXV           | kg m-2 s-1    | xy   | N    | self%mam_chem                           | SO2 emissions from explosive volcanoes
+ EMIS_SO2_NXV           | kg m-2 s-1    | xy   | N    | self%mam_chem                           | SO2 emissions from non-explosive volcanoes
+ EMIS_SO2_VOLC          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | SO2 emissions from explosive and non-explosive volcanoes
+ SFC_CONC_DMS           | m-3           | xy   | N    | self%mam_chem                           | Near-surface concentration of DMS in molecules-DMS m-3
+ SFC_CONC_MSA           | m-3           | xy   | N    | self%mam_chem                           | Near-surface concentration of MSA in molecules-MSA m-3
+ SFC_CONC_SO2           | m-3           | xy   | N    | self%mam_chem                           | Near-surface concentration of SO2 in molecules-SO2 m-3
+ SFC_CONC_H2SO4         | m-3           | xy   | N    | self%mam_chem                           | Near-surface concentration of H2SO4 in molecules-H2SO4 m-3
+ SFC_CONC_NH3           | m-3           | xy   | N    | self%mam_chem                           | Near-surface concentration of NH3 in molecules-NH3 m-3
+ SFC_CONC_SOAG          | m-3           | xy   | N    | self%mam_chem                           | Near-surface concentration of SOA(gas) in molecules-SOA m-3
+ CONC_DMS               | m-3           | xyz  | C    | self%mam_chem                           | Concentration of DMS in molecules-DMS m-3
+ CONC_MSA               | m-3           | xyz  | C    | self%mam_chem                           | Concentration of MSA in molecules-MSA m-3
+ CONC_SO2               | m-3           | xyz  | C    | self%mam_chem                           | Concentration of SO2 in molecules-SO2 m-3
+ CONC_H2SO4             | m-3           | xyz  | C    | self%mam_chem                           | Concentration of H2SO4 in molecules-H2SO4 m-3
+ CONC_NH3               | m-3           | xyz  | C    | self%mam_chem                           | Concentration of NH3 in molecules-NH3 m-3
+ CONC_SOAG              | m-3           | xyz  | C    | self%mam_chem                           | Concentration of SOA(gas) in molecules-SOA m-3
+ CMD_S_DMS              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of DMS in kg-S m-2
+ CMD_S_MSA              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of MSA in kg-S m-2
+ CMD_S_SO2              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of SO2 in kg-S m-2
+ CMD_S_H2SO4            | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of H2SO4 in kg-S m-2
+ CMD_S_GAS              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of sulfur in gas phase in kg-S m-2
+ CMD_N_NH3              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of NH3 in kg-N m-2
+ CMD_N_GAS              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of nitrogen in kg-N m-2
+ CMD_DMS                | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of DMS
+ CMD_MSA                | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of MSA
+ CMD_SO2                | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of SO2
+ CMD_H2SO4              | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of H2SO4
+ CMD_NH3                | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of NH3
+ CMD_SOAG               | kg m-2        | xy   | N    | self%mam_chem                           | Column mass density of SOA(gas)
+ DRY_DEP_SO2            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Dry deposition flux of sulfur dioxide (SO2)
+ DRY_DEP_H2SO4          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Dry deposition flux of sulfuric acid, (H2SO4 gas)
+ DRY_DEP_DMS            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Dry deposition flux of DMS
+ DRY_DEP_MSA            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Dry deposition flux of MSA
+ DRY_DEP_NH3            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Dry deposition flux of NH3
+ DRY_DEP_SOAG           | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Dry deposition flux of SOA(gas)
+ DDT_DMS_gas            | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Dimethyl sulfide (DMS) tendency due to gas phase chemistry
+ DDT_MSA_gas            | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Methanesulfonic acid (MSA) tendency due to gas phase chemistry
+ DDT_SO2_gas            | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfur dioxide (SO2) tendency due to gas phase chemistry
+ DDT_H2SO4_gas          | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfuric acid (H2SO4 gas) tendency due to gas phase chemistry
+ DDT_NH3_gas            | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Ammonia (NH3) tendency due to gas phase chemistry
+ DDT_SOAG_gas           | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Secondary Organic Aerosols (SOA gas) tendency due to gas phase chemistry
+ _DMS_gas               | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Dimethyl sulfide (DMS) before gas phase chemistry
+ _MSA_gas               | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Methanesulfonic acid (MSA) befoe gas phase chemistry
+ _SO2_gas               | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfur dioxide (SO2) before gas phase chemistry
+ _H2SO4_gas             | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfuric acid (H2SO4 gas) before gas phase chemistry
+ _NH3_gas               | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Ammonia (NH3) before gas phase chemistry
+ _SOAG_gas              | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Secondary Organic Aerosols (SOA gas) before gas phase chemistry
+ CPL_DMS_gas            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of dimethyl sulfide (DMS) due to gas phase chemistry
+ CPL_MSA_gas            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of methanesulfonic acid (MSA) due to gas phase chemistry
+ CPL_SO2_gas            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of sulfur dioxide (SO2) due to gas phase chemistry
+ CPL_H2SO4_gas          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of sulfuric acid (H2SO4 gas) due to gas phase chemistry
+ CPL_NH3_gas            | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of ammonia (NH3) due to gas phase chemistry
+ CPL_SOAG_gas           | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of Secondary Organic Aerosols (SOA gas) due to gas phase chemistry
+ CPL_S_DMS_gas          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of dimethyl sulfide (DMS) due to gas phase chemistry
+ CPL_S_MSA_gas          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of methanesulfonic acid (MSA) due to gas phase chemistry
+ CPL_S_SO2_gas          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of sulfur dioxide (SO2) due to gas phase chemistry
+ CPL_S_H2SO4_gas        | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of sulfuric acid (H2SO4 gas) due to gas phase chemistry
+ CPL_S_gas              | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of total sulfur due to gas phase chemistry
+ CPL_N_NH3_gas          | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of ammonia (NH3) due to gas phase chemistry
+ CPL_N_gas              | kg m-2 s-1    | xy   | N    | self%mam_chem                           | Column integrated tendency of total nitrogen due to gas phase chemistry
+ DDT_DMS_aq             | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Dimethyl sulfide (DMS gas) tendency due to aqueous phase chemistry
+ DDT_MSA_aq             | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Methanesulfonic acid (MSA gas) tendency due to aqueous phase chemistry
+ DDT_SO2_aq             | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfur dioxide (SO2 gas) tendency due to aqueous phase chemistry
+ DDT_H2SO4_aq           | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfuric acid (H2SO4 gas) tendency due to aqueous phase chemistry
+ DDT_NH3_aq             | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Ammonia (NH3 gas) tendency due to aqueous phase chemistry
+ DDT_SOAG_aq            | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Secondary Organic Aerosols (SOA gas) tendency due to aqueous phase chemistry
+ _DMS_aq                | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Dimethyl sulfide (DMS gas) before aqueous phase chemistry
+ _MSA_aq                | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Methanesulfonic acid (MSA gas) before aqueous phase chemistry
+ _SO2_aq                | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfur dioxide (SO2 gas) before aqueous phase chemistry
+ _H2SO4_aq              | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Sulfuric acid (H2SO4 gas) before aqueous phase chemistry
+ _NH3_aq                | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Ammonia (NH3 gas) tendency before aqueous phase chemistry
+ _SOAG_aq               | mol mol-1 s-1 | xyz  | C    | self%mam_chem                           | Secondary Organic Aerosols (SOA gas) before aqueous phase chemistry
+ pSO4_aq                | kg kg-1 s-1   | xyz  | C    | self%mam_chem                           | production rate of sulfate in aqueous phase
+ pNH4_aq                | kg kg-1 s-1   | xyz  | C    | self%mam_chem                           | production rate of ammonium in aqueous phase
+ pSO4_aq_SO2            | kg kg-1 s-1   | xyz  | C    | self%mam_chem                           | production rate of sulfate from sulfur dioxide (SO2) in aqueous phase
+ pSO4_aq_H2SO4          | kg kg-1 s-1   | xyz  | C    | self%mam_chem                           | production rate of sulfate from irreversible uptake of sulfuric acid vapor (H2SO4) in aqueous phase
+ pNH4_aq_NH3            | kg kg-1 s-1   | xyz  | C    | self%mam_chem                           | production rate of ammonium from dissociation of ammonia (NH3) in aqueous phase
+ OH                     | mol mol-1     | xyz  | C    | self%voc_chem .and. .not. self%mam_chem | OH with imposed diurnal cycle
+ pSOA_ANTHRO_VOC        | kg m-3 s-1    | xyz  | C    | self%voc_chem                           | Production of SOA from Anthropogenic + Biofuel Burning VOC
+ pSOA_ANTHRO_VOC_MMRday | kg m-3 d-1    | xyz  | C    | self%voc_chem                           | Production of SOA from Anthropogenic + Biofuel Burning VOC
+ pSOA_BIOB_VOC          | kg m-3 s-1    | xyz  | C    | self%voc_chem                           | Production of SOA from Biomass Burning VOC
+ pSOA_BIOB_VOC_MMRday   | kg m-3 d-1    | xyz  | C    | self%voc_chem                           | Production of SOA from Biomass Burning VOC
+ pSO2_OCS               | kg kg-1 s-1   | xyz  | C    | self%ocs_chem                           | Production of SO2 from OCS
+ pSO2_OCS_OH            | kg kg-1 s-1   | xyz  | C    | self%ocs_chem                           | Production of SO2 from OCS+OH
+ pSO2_OCS_O3p           | kg kg-1 s-1   | xyz  | C    | self%ocs_chem                           | Production of SO2 from OCS+O3p
+ pSO2_OCS_jOCS          | kg kg-1 s-1   | xyz  | C    | self%ocs_chem                           | Production of SO2 from OCS photolysis
+ lOCS                   | cm-3 s-1      | xyz  | C    | self%ocs_chem                           | Loss rate of OCS (molec cm-3 s-1)
+ lOCS_OH                | cm-3 s-1      | xyz  | C    | self%ocs_chem                           | Loss rate of OCS from OCS+OH(molec cm-3 s-1)
+ lOCS_O3p               | cm-3 s-1      | xyz  | C    | self%ocs_chem                           | Loss rate of OCS from OCS+O3p(molec cm-3 s-1)
+ lOCS_jOCS              | cm-3 s-1      | xyz  | C    | self%ocs_chem                           | Loss rate of OCS from photolysis (molec cm-3 s-1)
+ pScl_OCS               | kg m-2        | xy   | N    | self%ocs_chem                           | Production of SO2 from OCS (column integrated)
+
+category: INTERNAL
+#-----------------------------------------------------------------------------------------------------------------------
+ NAME     | UNITS     | DIMS | VLOC | FILL | ADD2EXPORT | COND          | LONG NAME
+#-----------------------------------------------------------------------------------------------------------------------
+ DMS      | mol mol-1 | xyz  | C    | 0.0  | T          | self%mam_chem | Dimethyl sulfide (DMS)
+ MSA      | mol mol-1 | xyz  | C    | 0.0  | T          | self%mam_chem | Methanesulfonic acid (MSA)
+ SO2      | mol mol-1 | xyz  | C    | 0.0  | T          | self%mam_chem | Sulfur dioxide (SO2)
+ H2SO4    | mol mol-1 | xyz  | C    | 0.0  | T          | self%mam_chem | Sulfuric acid (H2SO4 gas)
+ NH3      | mol mol-1 | xyz  | C    | 0.0  | T          | self%mam_chem | Ammonia (NH3)
+ SOAG     | mol mol-1 | xyz  | C    | 0.0  | T          | self%mam_chem | Secondary Organic Aerosols (SOA gas)
+ OCS      | mol mol-1 | xyz  | C    | 0.0  | T          | self%ocs_chem | Carbonyl Sulfide (OCS gas)
+ VOC      | mol mol-1 | xyz  | C    | 0.0  | T          | self%voc_chem | Volatile Organic Compound (VOC) --anthropogenic sources
+ VOCbiob  | mol mol-1 | xyz  | C    | 0.0  | T          | self%voc_chem | Volatile Organic Compound (VOC) -- biomass burning sources

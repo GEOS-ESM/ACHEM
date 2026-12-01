@@ -24,25 +24,27 @@ set (srcs
   ACHEM_GridCompMod.F90
   )
 
+# Process_Library (GOCART) provides DryDeposition, which replaces Chem_Shared's
+# DryDepositionGOCART (mapl3-porting-notes.md, step 6)
 esma_add_library (
   ${this}
   SRCS ${srcs}
-  DEPENDENCIES Chem_Shared MAPL GMAO_mpeu ESMF::ESMF NetCDF::NetCDF_Fortran
+  DEPENDENCIES Process_Library MAPL GMAO_mpeu ESMF::ESMF NetCDF::NetCDF_Fortran
+  TYPE SHARED
   )
 target_compile_definitions (${this} PRIVATE MAPL_MODE GEOS5)
 set_target_properties (${this} PROPERTIES COMPILE_FLAGS ${PP})
 
-new_esma_generate_automatic_code (
-  ${this} ACHEM_Registry.rc
-  "ACHEM_ExportSpec___.h;ACHEM_GetPointer___.h"
-  ACHEM_History___.rc
-  ${include_ACHEM} ${esma_etc}
-  "-f"
+mapl_acg (
+  ${this} ACHEM_StateSpecs.rc
+  IMPORT_SPECS EXPORT_SPECS INTERNAL_SPECS
   )
 
 file (GLOB_RECURSE rc_files CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} *.rc *.yaml)
+list (FILTER rc_files EXCLUDE REGEX "^regression/")
 foreach ( file ${rc_files} )
    get_filename_component( dir ${file} DIRECTORY )
    install( FILES ${file} DESTINATION etc/${dir} )
 endforeach()
 
+add_subdirectory(regression)

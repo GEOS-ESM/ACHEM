@@ -1,0 +1,58 @@
+# The 8 imports of ACHEM with VOC chemistry only (ACHEM_StateSpecs.rc),
+# restarted from the MAPL2 import state captured before the run phase.
+# Standard names and units as in the specs.
+mapl:
+
+  setServices:
+    sharedObj: libconfigurable_gridcomp
+    userRoutine: setservices_
+
+  misc:
+    restart:
+      internal: true
+
+  states:
+    internal:
+      AIRDENS:
+        standard_name: "Air density"
+        units: "kg m-3"
+        vertical_dim_spec: "center"
+      DELP:
+        standard_name: "Pressure Thickness"
+        units: "Pa"
+        vertical_dim_spec: "center"
+      PLE:
+        standard_name: "Edge pressure"
+        units: "Pa"
+        vertical_dim_spec: "edge"
+      T:
+        standard_name: "Air Temperature (from Dynamics)"
+        units: "K"
+        vertical_dim_spec: "center"
+      OH:
+        standard_name: "Hydroxyl radical (OH)"
+        units: "mol mol-1"
+        vertical_dim_spec: "center"
+      CO_BIOMASS_VOC:
+        standard_name: "CO Biomass Burning Emissions"
+        units: "kg m-2 s-1"
+        vertical_dim_spec: "none"
+      CO_BF_VOC:
+        standard_name: "CO Biofuel Emissions"
+        units: "kg m-2 s-1"
+        vertical_dim_spec: "none"
+      CO_FS_VOC:
+        standard_name: "CO Fossil Fuel Emissions"
+        units: "kg m-2 s-1"
+        vertical_dim_spec: "none"
+
+  # Re-export each internal, so it can be connected to ACHEM (as DataForTurbulence)
+  connections:
+    - {src_comp: "<self>", src_name: AIRDENS, src_intent: internal, dst_comp: "<self>", dst_name: AIRDENS, dst_intent: export}
+    - {src_comp: "<self>", src_name: DELP, src_intent: internal, dst_comp: "<self>", dst_name: DELP, dst_intent: export}
+    - {src_comp: "<self>", src_name: PLE, src_intent: internal, dst_comp: "<self>", dst_name: PLE, dst_intent: export}
+    - {src_comp: "<self>", src_name: T, src_intent: internal, dst_comp: "<self>", dst_name: T, dst_intent: export}
+    - {src_comp: "<self>", src_name: OH, src_intent: internal, dst_comp: "<self>", dst_name: OH, dst_intent: export}
+    - {src_comp: "<self>", src_name: CO_BIOMASS_VOC, src_intent: internal, dst_comp: "<self>", dst_name: CO_BIOMASS_VOC, dst_intent: export}
+    - {src_comp: "<self>", src_name: CO_BF_VOC, src_intent: internal, dst_comp: "<self>", dst_name: CO_BF_VOC, dst_intent: export}
+    - {src_comp: "<self>", src_name: CO_FS_VOC, src_intent: internal, dst_comp: "<self>", dst_name: CO_FS_VOC, dst_intent: export}

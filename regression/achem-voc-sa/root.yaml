@@ -1,0 +1,37 @@
+# ACHEM's only run phase, with the shipped configuration (VOC chemistry only),
+# on the grid of the MAPL2 capture (C12L72). DataForACHEM holds ACHEM's imports.
+mapl:
+
+  setServices:
+    sharedObj: libconfigurable_gridcomp
+    userRoutine: setservices_
+
+  geometry:
+    esmf_geom:
+      class: CubedSphere
+      im_world: 12
+    vertical_grid:
+      grid_type: model
+      fields: {pressure: PLE}
+      num_levels: 72
+
+  children:
+    DataForACHEM:
+      dso: libconfigurable_gridcomp.so
+      setservices: setservices_
+      config_file: data-for-achem.yaml
+
+    ACHEM:
+      dso: libACHEM.so
+      setservices: achem_setservices_
+      config_file: achem.yaml
+
+  connections:
+    - {name: AIRDENS, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: DELP, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: PLE, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: T, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: OH, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: CO_BIOMASS_VOC, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: CO_BF_VOC, src_comp: DataForACHEM, dst_comp: ACHEM}
+    - {name: CO_FS_VOC, src_comp: DataForACHEM, dst_comp: ACHEM}
