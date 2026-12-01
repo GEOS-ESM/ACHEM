@@ -61,6 +61,12 @@
    real, parameter, public :: mw_OCS   = 60.075e-3              ! molar mass of carbonyl sulfide,     'kg mol-1'
    real, parameter, public :: mw_SOAg  = 12.0e-3                ! molar mass of SOA(gas),             'kg mol-1'
 
+   ! Chem_ConstMod's values (Chem_Shared), used by MAPL2's DryDepositionGOCART;
+   ! passed to GOCART2G_Process's DryDeposition (they differ from MAPL_GRAV, MAPL_CP)
+   real, parameter, public :: chem_grav       = 9.80616         ! gravity,                            'm s-2'
+   real, parameter, public :: chem_cpd        = 1004.16         ! specific heat of dry air,           'J kg-1 K-1'
+   real, parameter, public :: chem_von_karman = 0.4             ! von Karman constant,                '1'
+
 !
 ! !PRIVATE PARAMETERS:
 

@@ -10,12 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added agent-oriented architecture documentation (`AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/decisions.md`)
+- Added `ACHEM_StateSpecs.rc`, `ACHEM_GridComp.yaml` (also in `AMIP/`, `AMIP.20C/`), the standalone regression case `regression/achem-voc-sa` and `mapl3-porting-notes.md`
 
 ### Changed
+
+- Ported ACHEM to MAPL3: specs from `ACHEM_StateSpecs.rc` (ACG), configuration from the component's YAML, internal tracers without the `ACHEM::` prefix and subscribed to the `TRADV`, `TRDIFF` and `MTR` services, MAPL3 error macros, private state and APIs; zero-diff with MAPL2 in the VOC configuration
+- Dry deposition uses GOCART's `Process_Library` (`DryDeposition`) instead of Chem_Shared's `DryDepositionGOCART`, with the same constants
 
 ### Fixed
 
 ### Removed
+
+- Removed `ACHEM_Registry.rc` (replaced by `ACHEM_StateSpecs.rc`)
 
 ### Deprecated
 

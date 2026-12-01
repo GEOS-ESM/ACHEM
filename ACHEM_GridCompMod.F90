@@ -1,4 +1,4 @@
-#include "MAPL_Generic.h"
+#include "MAPL.h"
 
 !-------------------------------------------------------------------------
 !     NASA/GSFC, Global Modeling and Assimilation Office, Code 610.1     !
@@ -15,14 +15,16 @@
 !
    use ESMF
    use MAPL
+   use gFTL2_StringVector,    only: StringVector
 
    use m_StrTemplate,         only: StrTemplate
 
-   use DryDepositionMod,      only: DryDepositionGOCART
+   use GOCART2G_Process,      only: DryDeposition
 
    use GACL_ConstantsMod,     only: pi, g_earth, N_avog, R_univ, &
                                     mw_air, mw_S, mw_SO2, mw_SO4, mw_H2SO4, &
-                                    mw_DMS, mw_MSA, mw_OH, mw_NO3, mw_N, mw_NH3, mw_NH4, mw_SOAg
+                                    mw_DMS, mw_MSA, mw_OH, mw_NO3, mw_N, mw_NH3, mw_NH4, mw_SOAg, &
+                                    chem_grav, chem_cpd, chem_von_karman
 
    use GACL_DryDepositionMod, only: DepositionVelocity
 
@@ -65,10 +67,6 @@
 ! ------------
   type AChem_State
      private
-     type(ESMF_Config)   :: CF                        ! Private Config
-
-     type(ESMF_Grid)     :: grid                      ! Grid
-
      logical             :: verbose                   ! turn on/off more verbose messages
 
      logical             :: mam_chem                  ! aerosol chemistry for MAM and alike
@@ -91,7 +89,7 @@
      real, dimension(4)  :: aviation_layers           ! heights of the LTO, CDS and CRS layers
 
      integer             :: nymd_volcanic_emiss       ! nYMD of last volcanic emission update
-     character(len=1024) :: volcanic_emiss_file       ! resource file with volcanic emissions data
+     character(len=:), allocatable :: volcanic_emiss_file ! resource file with volcanic emissions data
      integer             :: n_volcanoes = 0           ! point wise location, amount, elevation, plume height, cell indexes
      real, pointer, dimension(:)    :: volc_lat   => null(), &
                                        volc_lon   => null(), &
@@ -107,11 +105,14 @@
                                                       ! if it is from climatology
   end type AChem_State
 
-! Hook for the ESMF
-! -----------------
-  type AChem_Wrap
-     type (AChem_State), pointer :: PTR => null()
-  end type AChem_Wrap
+  character(*), parameter :: PRIVATE_STATE = "AChem_State"
+
+  ! MAPL3 pointers to vertically edge-located fields are 1-based; MAPL2's were
+  ! 0:LM, which DryDeposition (pointer dummy hghte) assumes. Remaps a pointer in
+  ! place (if associated) to MAPL2's bounds.
+  interface zero_based_edges
+     module procedure zero_based_edges_3d
+  end interface zero_based_edges
 
 contains
 
@@ -129,10 +130,10 @@ contains
 
 ! !ARGUMENTS:
 
-    type(ESMF_GridComp), intent(INOUT) :: GC  ! gridded component
-    integer, optional                  :: RC  ! return code
+    type(ESMF_GridComp)                :: GC  ! gridded component
+    integer, intent(out)               :: RC  ! return code
 
-! !DESCRIPTION: Sets Initialize, Run and Finalize services.
+! !DESCRIPTION: Sets Initialize, Run, Finalize services.
 !
 ! !REVISION HISTORY:
 !
@@ -141,79 +142,70 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                            __Iam__('SetServices')
+    integer :: status
 
 !   Local derived type aliases
 !   --------------------------
     type (AChem_State), pointer  :: self   ! internal state
-    type (AChem_Wrap)            :: wrap
 
-    character(len=ESMF_MAXSTR) :: comp_name
+    character(len=:), allocatable :: comp_name
 
 !   Local variables
 !   --------------------------
-    integer :: n
+    real, allocatable  :: aviation_layers(:)
+    type(StringVector) :: tracers
 
 !                              ------------
 
-!   Get my name and set-up traceback handle
-!   ---------------------------------------
-    call ESMF_GridCompGet( GC, name=comp_name, __RC__ )
-    Iam = TRIM(comp_name) // '::' // trim(Iam)
+!   Get my name
+!   -----------
+    call MAPL_GridCompGet(GC, name=comp_name, _RC)
 
-!   Wrap internal state for storing in GC; rename legacyState
-!   -------------------------------------
-    allocate(self, __STAT__)
-    wrap%ptr => self
+!   Private state
+!   -------------
+    _SET_NAMED_PRIVATE_STATE(GC, AChem_State, PRIVATE_STATE)
+    _GET_NAMED_PRIVATE_STATE(GC, AChem_State, PRIVATE_STATE, self)
 
-!   Load private Config Attributes
-!   ------------------------------
-    self%CF = ESMF_ConfigCreate(__RC__)
-    call ESMF_ConfigLoadFile(self%CF, 'ACHEM_GridComp.rc', __RC__)
-
-    call ESMF_ConfigGetAttribute(self%CF, self%verbose, label='verbose:', default=.false., __RC__)
+!   Private configuration (MAPL2: ACHEM_GridComp.rc; here the component's
+!   configuration, ACHEM_GridComp.yaml)
+!   ----------------------------------------------------------------------
+    call MAPL_GridCompGetResource(GC, 'verbose', self%verbose, default=.false., _RC)
 
     ! gas phase options
-    call ESMF_ConfigGetAttribute(self%CF, self%gas_phase_chem, label='gas_chemistry:', default=.true., __RC__)
+    call MAPL_GridCompGetResource(GC, 'gas_chemistry', self%gas_phase_chem, default=.true., _RC)
 
     ! aqueous phase options
-    call ESMF_ConfigGetAttribute(self%CF, self%aqu_phase_chem, label='aqueous_chemistry:', default=.true., __RC__)
-    call ESMF_ConfigGetAttribute(self%CF, self%aqu_solver_max_dt, label='aqueous_chemistry_solver_max_dt:', default=60.0, __RC__)
-#if (0)
-    ! combo(gas- and aqueous-phase) options
-    call ESMF_ConfigGetAttribute(self%CF, self%combo_chem, label='combo_chemistry:', default=.true., __RC__)
-    call ESMF_ConfigGetAttribute(self%CF, self%combo_solver_max_dt, label='combo_chemistry_max_dt:', default=10.0, __RC__)
-#endif
+    call MAPL_GridCompGetResource(GC, 'aqueous_chemistry', self%aqu_phase_chem, default=.true., _RC)
+    call MAPL_GridCompGetResource(GC, 'aqueous_chemistry_solver_max_dt', self%aqu_solver_max_dt, default=60.0, _RC)
+
     ! other options
-    call ESMF_ConfigGetAttribute(self%CF, self%apply_diurnal_cycle, label='apply_diurnal_cycle:', default=.true., __RC__)
+    call MAPL_GridCompGetResource(GC, 'apply_diurnal_cycle', self%apply_diurnal_cycle, default=.true., _RC)
 
     ! volcanic emissions
-    call ESMF_ConfigGetAttribute(self%CF, self%volcanic_emiss_file, Label='volcanoes:', default='/dev/null', __RC__)
+    call MAPL_GridCompGetResource(GC, 'volcanoes', self%volcanic_emiss_file, default='/dev/null', _RC)
 
     ! heights of aviation layers
-    self%aviation_layers = 0.0
-    call ESMF_ConfigFindLabel(self%CF, Label='aviation_vertical_layers:', __RC__)
-    AVIATION_LAYERS: do n = 1, 4
-        call ESMF_ConfigGetAttribute(self%CF, self%aviation_layers(n), __RC__)
-    end do AVIATION_LAYERS
+    call MAPL_GridCompGetResource(GC, 'aviation_vertical_layers', aviation_layers, _RC)
+    _ASSERT(size(aviation_layers) == 4, 'aviation_vertical_layers must have 4 values')
+    self%aviation_layers = aviation_layers
 
     ! OCS chemistry
-    call ESMF_ConfigGetAttribute(self%CF, self%ocs_chem, Label='ocs_chemistry:', default=.false., __RC__)
+    call MAPL_GridCompGetResource(GC, 'ocs_chemistry', self%ocs_chem, default=.false., _RC)
 
     if (self%ocs_chem) then
-        call ESMF_ConfigGetAttribute(self%CF, self%ocs_surface_vmr,  Label='ocs_surface_vmr:', __RC__)
+        call MAPL_GridCompGetResource(GC, 'ocs_surface_vmr', self%ocs_surface_vmr, _RC)
     else
         self%ocs_surface_vmr = 0.0
     end if
 
     ! VOC chemistry
-    call ESMF_ConfigGetAttribute(self%CF, self%voc_chem, Label='voc_chemistry:', default=.false., __RC__)
+    call MAPL_GridCompGetResource(GC, 'voc_chemistry', self%voc_chem, default=.false., _RC)
 
     if (self%voc_chem) then
-        call ESMF_ConfigGetAttribute(self%CF, self%voc_BiomassBurnFactor, Label='voc_BiomassBurnFactor:', __RC__)
-        call ESMF_ConfigGetAttribute(self%CF, self%voc_AnthroFactor, Label='voc_AnthroFactor:', __RC__)
-        call ESMF_ConfigGetAttribute(self%CF, self%voc_MW, Label='voc_MW:', __RC__)
-        call ESMF_ConfigGetAttribute(self%CF, self%soa_MW, Label='soa_MW:', __RC__)
+        call MAPL_GridCompGetResource(GC, 'voc_BiomassBurnFactor', self%voc_BiomassBurnFactor, _RC)
+        call MAPL_GridCompGetResource(GC, 'voc_AnthroFactor', self%voc_AnthroFactor, _RC)
+        call MAPL_GridCompGetResource(GC, 'voc_MW', self%voc_MW, _RC)
+        call MAPL_GridCompGetResource(GC, 'soa_MW', self%soa_MW, _RC)
     end if
 
     ! Minimalistic atmospheric mechanism for MAM and alike
@@ -224,11 +216,11 @@ contains
     end if
 
     if (MAPL_AM_I_ROOT()) then
-        print *, trim(Iam)//': Configuration'
-        print *, trim(Iam)//':     gas chemistry = ', self%gas_phase_chem
-        print *, trim(Iam)//': aqueous chemistry = ', self%aqu_phase_chem
-        print *, trim(Iam)//':     VOC chemistry = ', self%voc_chem
-        print *, trim(Iam)//':     OCS chemistry = ', self%ocs_chem
+        print *, trim(comp_name)//'::SetServices: Configuration'
+        print *, trim(comp_name)//'::SetServices:     gas chemistry = ', self%gas_phase_chem
+        print *, trim(comp_name)//'::SetServices: aqueous chemistry = ', self%aqu_phase_chem
+        print *, trim(comp_name)//'::SetServices:     VOC chemistry = ', self%voc_chem
+        print *, trim(comp_name)//'::SetServices:     OCS chemistry = ', self%ocs_chem
         print *, ''
     end if
 
@@ -239,14 +231,9 @@ contains
 
 !   Set the Initialize, Run, Finalize entry points
 !   ----------------------------------------------
-    call MAPL_GridCompSetEntryPoint(GC, ESMF_METHOD_INITIALIZE, Initialize_, __RC__)
-    call MAPL_GridCompSetEntryPoint(GC, ESMF_METHOD_RUN,        Run_,        __RC__)
-    call MAPL_GridCompSetEntryPoint(GC, ESMF_METHOD_FINALIZE,   Finalize_,   __RC__)
-
-!   Store internal state in GC
-!   --------------------------
-    call ESMF_UserCompSetInternalState(GC, 'AChem_State', wrap, STATUS)
-    VERIFY_(STATUS)
+    call MAPL_GridCompSetEntryPoint(GC, ESMF_METHOD_INITIALIZE, Initialize_, _RC)
+    call MAPL_GridCompSetEntryPoint(GC, ESMF_METHOD_RUN,        Run_, phase_name='run', _RC)
+    call MAPL_GridCompSetEntryPoint(GC, ESMF_METHOD_FINALIZE,   Finalize_,   _RC)
 
 !                         ------------------
 !                         MAPL Data Services
@@ -254,648 +241,64 @@ contains
 
 !BOS
 !
-! !IMPORT STATE:
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'AIRDENS',  &
-                            LONG_NAME  = 'Air density',  &
-                            UNITS      = 'kg m-3', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'DELP',  &
-                            LONG_NAME  = 'Pressure Thickness',  &
-                            UNITS      = 'Pa', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'PLE',  &
-                            LONG_NAME  = 'Edge pressure',  &
-                            UNITS      = 'Pa', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationEdge,    &
-                            __RC__)
-
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'T',  &
-                            LONG_NAME  = 'Air Temperature (from Dynamics)',  &
-                            UNITS      = 'K', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            __RC__)
-
-
-
-    OPTIONAL_CHEM_IMPORT: if (self%mam_chem) then
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'AREA',  &
-                            LONG_NAME  = 'Cell area',  &
-                            UNITS      = 'm2', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'ZLE',  &
-                            LONG_NAME  = 'Edge heights',  &
-                            UNITS      = 'm', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationEdge,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'QLTOT',  &
-                            LONG_NAME  = 'Mass fraction of cloud liquid water',  &
-                            UNITS      = 'kg kg-1', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'FCLD',  &
-                            LONG_NAME  = 'Cloud fraction for radiation',  &
-                            UNITS      = '1', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'U10N',  &
-                            LONG_NAME  = 'Equivalent neutral 10 meter eastward wind',  &
-                            UNITS      = 'm s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'V10N',  &
-                            LONG_NAME  = 'Equivalent neutral 10 meter northward wind',  &
-                            UNITS      = 'm s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'FROCEAN',  &
-                            LONG_NAME  = 'Fraction of ocean',  &
-                            UNITS      = '1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'LWI',  &
-                            LONG_NAME  = 'Land-water-ice flags',  &
-                            UNITS      = '1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'USTAR',  &
-                            LONG_NAME  = 'Surface (friction) velocity scale',  &
-                            UNITS      = 'm s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SH',  &
-                            LONG_NAME  = 'Sensible heat flux',  &
-                            UNITS      = 'W/m2', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'Z0H',  &
-                            LONG_NAME  = 'Surface roughness for heat',  &
-                            UNITS      = 'm', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'ZPBL',  &
-                            LONG_NAME  = 'Height of PBL',  &
-                            UNITS      = 'm', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'TS',  &
-                            LONG_NAME  = 'Surface skin temperature',  &
-                            UNITS      = 'K', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'H2O2',  &
-                            LONG_NAME  = 'Hydrogen peroxide (H2O2)',  &
-                            UNITS      = 'mol mol-1', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'OH',  &
-                            LONG_NAME  = 'Hydroxyl radical (OH)',  &
-                            UNITS      = 'mol mol-1', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'NO3',  &
-                            LONG_NAME  = 'Nitrogen trixide (NO3)',  &
-                            UNITS      = 'mol mol-1', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'O3',  &
-                            LONG_NAME  = 'Ozone (mass mixing ratio)',  &
-                            UNITS      = 'kg kg-1', &
-                            DIMS       = MAPL_DimsHorzVert,    &
-                            VLOCATION  = MAPL_VLocationCenter,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'DMS_CONC_OCEAN',  &
-                            LONG_NAME  = 'Surface seawater concentration of DMS',  &
-                            UNITS      = 'nmol L-1-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_FIRES',  &
-                            LONG_NAME  = 'SO2 emissions from biomass burning',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_NONENERGY',  &
-                            LONG_NAME  = 'SO2 emissions from non-energy sectors',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_ENERGY',  &
-                            LONG_NAME  = 'SO2 emissions from energy sector',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_SHIPPING',  &
-                            LONG_NAME  = 'SO2 emissions from shipping sector',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_AIRCRAFT_LTO',  &
-                            LONG_NAME  = 'SO2 emissions from aviation (LTO layer)',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_AIRCRAFT_CDS',  &
-                            LONG_NAME  = 'SO2 emissions from aviation (CDS layer)',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SO2_EMIS_AIRCRAFT_CRS',  &
-                            LONG_NAME  = 'SO2 emissions from aviation (CRS layer)',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'NH3_EMIS',  &
-                            LONG_NAME  = 'NH3 emissions - all sectors excluding biomass burning',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'NH3_EMIS_FIRE',  &
-                            LONG_NAME  = 'NH3 emissions - biomass burning',  &
-                            UNITS      = 'kg m-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    call MAPL_AddImportSpec(GC, &
-                            SHORT_NAME = 'SOAG_EMIS',  &
-                            LONG_NAME  = 'SOA(gas) surface emissions',  &
-                            UNITS      = 'm-2 s-1', &
-                            DIMS       = MAPL_DimsHorzOnly,    &
-                            VLOCATION  = MAPL_VLocationNone,    &
-                            RESTART    = MAPL_RestartSkip, &
-                            __RC__)
-
-    end if OPTIONAL_CHEM_IMPORT
-
-
-
-    OPTIONAL_VOC_IMPORTS: if (self%voc_chem) then
-
-     if (.not. self%mam_chem) then
-        call MAPL_AddImportSpec(GC, &
-                                SHORT_NAME = 'OH',  &
-                                LONG_NAME  = 'Hydroxyl radical (OH)',  &
-                                UNITS      = 'mol mol-1', &
-                                DIMS       = MAPL_DimsHorzVert,    &
-                                VLOCATION  = MAPL_VLocationCenter,    &
-                                RESTART    = MAPL_RestartSkip, &
-                                __RC__)
-     end if
-
-        call MAPL_AddImportSpec(GC, &
-                                SHORT_NAME = 'CO_BIOMASS_VOC',  &
-                                LONG_NAME  = 'CO Biomass Burning Emissions',  &
-                                UNITS      = 'kg m-2 s-1', &
-                                DIMS       = MAPL_DimsHorzOnly,    &
-                                VLOCATION  = MAPL_VLocationNone,   &
-                                RESTART    = MAPL_RestartSkip, &
-                                __RC__)
-
-         call MAPL_AddImportSpec(GC, &
-                                SHORT_NAME = 'CO_BF_VOC',  &
-                                LONG_NAME  = 'CO Biofuel Emissions',  &
-                                UNITS      = 'kg m-2 s-1', &
-                                DIMS       = MAPL_DimsHorzOnly,    &
-                                VLOCATION  = MAPL_VLocationNone,    &
-                                RESTART    = MAPL_RestartSkip, &
-                                __RC__)
-
-         call MAPL_AddImportSpec(GC, &
-                                SHORT_NAME = 'CO_FS_VOC',  &
-                                LONG_NAME  = 'CO Fossil Fuel Emissions',  &
-                                UNITS      = 'kg m-2 s-1', &
-                                DIMS       = MAPL_DimsHorzOnly,    &
-                                VLOCATION  = MAPL_VLocationNone,    &
-                                RESTART    = MAPL_RestartSkip, &
-                                __RC__)
-
-    end if OPTIONAL_VOC_IMPORTS
-
-
-    OPTIONAL_OCS_IMPORTS: if (self%ocs_chem) then
-        call MAPL_AddImportSpec(GC, &
-                                SHORT_NAME = 'TROPP',  &
-                                LONG_NAME  = 'Tropopause pressure based on blended estimate',  &
-                                UNITS      = 'Pa', &
-                                DIMS       = MAPL_DimsHorzOnly,    &
-                                VLOCATION  = MAPL_VLocationNone,    &
-                                __RC__)
-
-        call MAPL_AddImportSpec(GC,                                &
-                                SHORT_NAME = 'OHSTRAT',            &
-                                LONG_NAME  = 'Hydroxyl radical',   &
-                                UNITS      = 'mol mol-1',          &
-                                DIMS       = MAPL_DimsHorzVert,    &
-                                VLOCATION  = MAPL_VLocationCenter, &
-                                __RC__)
-
-        call MAPL_AddImportSpec(GC,                                &
-                                SHORT_NAME = 'O3P',                &
-                                LONG_NAME  = 'O triplet P',        &
-                                UNITS      = 'mol mol-1',          &
-                                DIMS       = MAPL_DimsHorzVert,    &
-                                VLOCATION  = MAPL_VLocationCenter, &
-                                __RC__)
-
-        call MAPL_AddImportSpec(GC,                                  &
-                                SHORT_NAME = 'OCS_JRATE',            &
-                                LONG_NAME  = 'OCS photolysis rates', &
-                                UNITS      = 's-1',                  &
-                                DIMS       = MAPL_DimsHorzVert,      &
-                                VLOCATION  = MAPL_VLocationCenter,   &
-                                __RC__)
-
-    end if OPTIONAL_OCS_IMPORTS
-
-
-! !INTERNAL STATE:
-
-    OPTIONAL_CHEM_INTERNAL: if (self%mam_chem) then
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'DMS',           &
-                                  LONG_NAME  = 'Dimethyl sulfide (DMS)',               &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST',            &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'MSA',           &
-                                  LONG_NAME  = 'Methanesulfonic acid (MSA)',           &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST',            &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'SO2',           &
-                                  LONG_NAME  = 'Sulfur dioxide (SO2)',                 &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST:MAM',        &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'H2SO4',         &
-                                  LONG_NAME  = 'Sulfuric acid (H2SO4 gas)',            &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST:MAM',        &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'NH3',           &
-                                  LONG_NAME  = 'Ammonia (NH3)',                        &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST:MAM',        &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'SOAG',          &
-                                  LONG_NAME  = 'Secondary Organic Aerosols (SOA gas)', &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST:MAM',        &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-    end if OPTIONAL_CHEM_INTERNAL
-
-
-    OPTIONAL_OCS_INTERNAL: if (self%ocs_chem) then
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'OCS',           &
-                                  LONG_NAME  = 'Carbonyl Sulfide (OCS gas)',           &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST:MAM',        &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-    end if OPTIONAL_OCS_INTERNAL
-
-
-    OPTIONAL_VOC_INTERNAL: if (self%voc_chem) then
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'VOC',              &
-                                  LONG_NAME  = 'Volatile Organic Compound (VOC) --anthropogenic sources', &
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST',            &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-        call MAPL_AddInternalSpec(GC,                                                  &
-                                  SHORT_NAME = trim(comp_name)//'::'//'VOCbiob',       &
-                                  LONG_NAME  = 'Volatile Organic Compound (VOC) -- biomass burning sources',&
-                                  UNITS      = 'mol mol-1',                            &
-                                  DIMS       = MAPL_DimsHorzVert,                      &
-                                  VLOCATION  = MAPL_VLocationCenter,                   &
-                                  FRIENDLYTO = 'DYNAMICS:TURBULENCE:MOIST',            &
-                                  ADD2EXPORT = .true.,                                 &
-                                  __RC__)
-
-    end if OPTIONAL_VOC_INTERNAL
-
-! !EXTERNAL STATE:
-    OPTIONAL_CHEM_EXPORT: if (self%mam_chem) then
-#include "ACHEM_ExportSpec___.h"
-    end if OPTIONAL_CHEM_EXPORT
-
-
-    OPTIONAL_VOC_EXPORT: if (self%voc_chem) then
-
-     if (.not. self%mam_chem) then
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'OH',  &
-        LONG_NAME          = 'OH with imposed diurnal cycle',  &
-        UNITS              = 'mol mol-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-     end if
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSOA_ANTHRO_VOC',  &
-        LONG_NAME          = 'Production of SOA from Anthropogenic + Biofuel Burning VOC',  &
-        UNITS              = 'kg m-3 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSOA_ANTHRO_VOC_MMRday',  &
-        LONG_NAME          = 'Production of SOA from Anthropogenic + Biofuel Burning VOC',  &
-        UNITS              = 'kg m-3 d-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSOA_BIOB_VOC',  &
-        LONG_NAME          = 'Production of SOA from Biomass Burning VOC',  &
-        UNITS              = 'kg m-3 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSOA_BIOB_VOC_MMRday',  &
-        LONG_NAME          = 'Production of SOA from Biomass Burning VOC',  &
-        UNITS              = 'kg m-3 d-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-    end if OPTIONAL_VOC_EXPORT
-
-
-    OPTIONAL_OCS_EXPORT: if (self%ocs_chem) then
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSO2_OCS',  &
-        LONG_NAME          = 'Production of SO2 from OCS',  &
-        UNITS              = 'kg kg-1 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSO2_OCS_OH',  &
-        LONG_NAME          = 'Production of SO2 from OCS+OH',  &
-        UNITS              = 'kg kg-1 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSO2_OCS_O3p',  &
-        LONG_NAME          = 'Production of SO2 from OCS+O3p',  &
-        UNITS              = 'kg kg-1 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pSO2_OCS_jOCS',  &
-        LONG_NAME          = 'Production of SO2 from OCS photolysis',  &
-        UNITS              = 'kg kg-1 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'lOCS',  &
-        LONG_NAME          = 'Loss rate of OCS (molec cm-3 s-1)',  &
-        UNITS              = 'cm-3 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'lOCS_OH',  &
-        LONG_NAME          = 'Loss rate of OCS from OCS+OH(molec cm-3 s-1)',  &
-        UNITS              = 'cm-3 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'lOCS_O3p',  &
-        LONG_NAME          = 'Loss rate of OCS from OCS+O3p(molec cm-3 s-1)',  &
-        UNITS              = 'cm-3 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'lOCS_jOCS',  &
-        LONG_NAME          = 'Loss rate of OCS from photolysis (molec cm-3 s-1)',  &
-        UNITS              = 'cm-3 s-1', &
-        DIMS               = MAPL_DimsHorzVert,    &
-        VLOCATION          = MAPL_VLocationCenter,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-
-     call MAPL_AddExportSpec(GC,  &
-        SHORT_NAME         = 'pScl_OCS',  &
-        LONG_NAME          = 'Production of SO2 from OCS (column integrated)',  &
-        UNITS              = 'kg m-2', &
-        DIMS               = MAPL_DimsHorzOnly,    &
-        VLOCATION          = MAPL_VLocationNone,    &
-                                                       RC=STATUS  )
-     VERIFY_(STATUS)
-
-    end if OPTIONAL_OCS_EXPORT
+! The specs are in ACHEM_StateSpecs.rc; which exist depends on the switches
+! read above (COND column).
+
+#include "ACHEM_Import___.h"
+
+#include "ACHEM_Internal___.h"
+
+#include "ACHEM_Export___.h"
+
+! The internal tracers were FRIENDLYTO='DYNAMICS:TURBULENCE:MOIST' in MAPL2
+! (SO2, H2SO4, NH3, SOAG and OCS also to MAM): one subscription each to
+! DynCore's TRADV, Turbulence's TRDIFF and Moist's MTR services.
+! TODO: MAM (not ported to MAPL3) has no service to subscribe to yet.
+    if (self%mam_chem) then
+        call tracers%push_back('DMS')
+        call tracers%push_back('MSA')
+        call tracers%push_back('SO2')
+        call tracers%push_back('H2SO4')
+        call tracers%push_back('NH3')
+        call tracers%push_back('SOAG')
+    end if
+    if (self%ocs_chem) then
+        call tracers%push_back('OCS')
+    end if
+    if (self%voc_chem) then
+        call tracers%push_back('VOC')
+        call tracers%push_back('VOCbiob')
+    end if
+
+    if (tracers%size() > 0) then
+        call MAPL_GridCompAddSpec(GC,                                       &
+             state_intent  = ESMF_STATEINTENT_IMPORT,                       &
+             short_name    = 'TRADV',                                       &
+             standard_name = 'advected_quantities',                         &
+             itemtype      = MAPL_STATEITEM_SERVICE,                        &
+             service_items = tracers, _RC)
+
+        call MAPL_GridCompAddSpec(GC,                                       &
+             state_intent  = ESMF_STATEINTENT_IMPORT,                       &
+             short_name    = 'TRDIFF',                                      &
+             standard_name = 'turbulently_diffused_quantities',             &
+             itemtype      = MAPL_STATEITEM_SERVICE,                        &
+             service_items = tracers, _RC)
+
+        call MAPL_GridCompAddSpec(GC,                                       &
+             state_intent  = ESMF_STATEINTENT_IMPORT,                       &
+             short_name    = 'MTR',                                         &
+             standard_name = 'tracers_for_moist',                           &
+             itemtype      = MAPL_STATEITEM_SERVICE,                        &
+             service_items = tracers, _RC)
+    end if
 
 !EOS
-
-!   Set the Profiling timers
-!   ------------------------
-    call MAPL_TimerAdd(GC, name = 'TOTAL',                __RC__)
-    call MAPL_TimerAdd(GC, name = 'RUN',                  __RC__)
-    call MAPL_TimerAdd(GC, name = '-EMISSIONS',           __RC__)
-    call MAPL_TimerAdd(GC, name = '-CHEMISTRY',           __RC__)
-    call MAPL_TimerAdd(GC, name = '--CHEMISTRY_GAS',      __RC__)
-    call MAPL_TimerAdd(GC, name = '--CHEMISTRY_AQUEOUS',  __RC__)
-    call MAPL_TimerAdd(GC, name = '--CHEMISTRY_VOC',      __RC__)
-    call MAPL_TimerAdd(GC, name = '--CHEMISTRY_OCS',      __RC__)
-    call MAPL_TimerAdd(GC, name = 'INITIALIZE',           __RC__)
-
-
-!   Generic Set Services
-!   --------------------
-    call MAPL_GenericSetServices(GC, __RC__)
 
 !   All done
 !   --------
 
-    RETURN_(ESMF_SUCCESS)
+    _RETURN(_SUCCESS)
 
   end subroutine SetServices
 
@@ -918,14 +321,13 @@ contains
 
 ! !INPUT PARAMETERS:
 
-   type(ESMF_Clock),  intent(inout)   :: CLOCK   ! The clock
+   type(ESMF_Clock)                   :: CLOCK   ! The clock
 
 ! !OUTPUT PARAMETERS:
 
-   type(ESMF_GridComp), intent(inout) :: GC      ! Grid Component
-   type(MAPL_MetaComp), pointer       :: mgState ! MAPL generic state
-   type(ESMF_State), intent(inout)    :: IMPORT  ! Import State
-   type(ESMF_State), intent(inout)    :: EXPORT  ! Export State
+   type(ESMF_GridComp)                :: GC      ! Grid Component
+   type(ESMF_State)                   :: IMPORT  ! Import State
+   type(ESMF_State)                   :: EXPORT  ! Export State
    integer, intent(out)               :: rc      ! Error return code:
                                                  !  0 - all is well
                                                  !  1 -
@@ -939,69 +341,39 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('Initialize_')
+    integer :: status
 
     type(AChem_State), pointer      :: self        ! Legacy state
-    type(ESMF_Grid)                 :: GRID        ! Grid
-    type(ESMF_Config)               :: CF          ! Universal Config
 
-    integer                         :: i1, i2, im  ! 3D Dimensions
-    integer                         :: j1, j2, jm  !
+    integer                         :: i1, i2      ! 3D Dimensions
+    integer                         :: j1, j2      !
     integer                         :: km          !
 
     integer                         :: nymd, nhms  ! date, time
     real                            :: cdt         ! time step in secs
 
-    character(len=ESMF_MAXSTR)      :: comp_name   ! component's name
+    character(len=:), allocatable   :: comp_name   ! component's name
 
     real, pointer, dimension(:,:,:) :: q_H2O2      ! H2O2
     logical, parameter :: using_GMI_H2O2 = .false. ! coupling with GMI is not implemented
 
 
-!  Declare pointers to IMPORT/EXPORT/INTERNAL states
-!  -------------------------------------------------
-#if(0)
-#include "ACHEM_DeclarePointer___.h"
-#endif
-
-!  Get my name and set-up traceback handle
-!  ---------------------------------------
-   call ESMF_GridCompGet(GC, name=comp_name, __RC__)
-   Iam = trim(comp_name) // '::' // trim(Iam)
+!  Get my name
+!  -----------
+   call MAPL_GridCompGet(GC, name=comp_name, _RC)
 
 !                               --------
    if (MAPL_AM_I_ROOT()) then
-      print *, trim(Iam)//': Starting...'
+      print *, trim(comp_name)//'::Initialize_: Starting...'
       print *, ''
    end if
 
-
-!  Get my internal MAPL_Generic state
-!  -----------------------------------
-   call MAPL_GetObjectFromGC(GC, mgState, __RC__)
-
-   call MAPL_TimerOn(mgState, 'TOTAL',      __RC__)
-   call MAPL_TimerOn(mgState, 'INITIALIZE', __RC__)
-
-
-!  Initialize MAPL Generic
-!  -----------------------
-   call MAPL_GenericInitialize(GC, IMPORT, EXPORT, clock, __RC__)
-
-!  Get pointers to IMPORT/EXPORT/INTERNAL states
-!  ---------------------------------------------
-#if(0)
-#include "ACHEM_GetPointer___.h"
-#endif
+   call MAPL_GridCompTimerStart(GC, 'TOTAL',      _RC)
+   call MAPL_GridCompTimerStart(GC, 'INITIALIZE', _RC)
 
 !  Extract relevant runtime information
 !  ------------------------------------
-   call extract_(GC, CLOCK, self, GRID, CF, i1, i2, im, j1, j2, jm, km, nymd, nhms, cdt, __RC__)
-
-
-!  Set the grid
-!  -------------------------------------------------
-   self%grid = GRID
+   call extract_(GC, CLOCK, self, i1, i2, j1, j2, km, nymd, nhms, cdt, _RC)
 
 !  Initialize volcanic emissions timestamp
 !  ---------------------------------------
@@ -1020,12 +392,14 @@ contains
    INIT_H2O2: if (self%aqu_phase_chem) then
       ! Initialize the internal copy of H2O2
       ! ------------------------------------
-      allocate(self%h2o2(i1:i2,j1:j2,km), __STAT__)
+      allocate(self%h2o2(i1:i2,j1:j2,km), _STAT)
 
       if (using_GMI_H2O2) then
          self%h2o2 = 0.0 ! initial value is not important if H2O2 is from GMI
       else
-         call MAPL_GetPointer(import, q_H2O2, 'H2O2', __RC__)
+         ! TODO: not checked whether the H2O2 import holds data at Initialize
+         ! in MAPL3 (it does in MAPL2); aqueous chemistry is not regression-tested
+         call MAPL_StateGetPointer(import, q_H2O2, 'H2O2', _RC)
          self%h2o2 = q_H2O2
       end if
    else
@@ -1034,10 +408,11 @@ contains
 
 !  All done
 !  --------
-   call MAPL_TimerOff(mgState, 'INITIALIZE', __RC__)
-   call MAPL_TimerOff(mgState, 'TOTAL',      __RC__)
+   call MAPL_GridCompTimerStop(GC, 'INITIALIZE', _RC)
+   call MAPL_GridCompTimerStop(GC, 'TOTAL',      _RC)
 
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
+   _UNUSED_DUMMY(export)
 
    end subroutine Initialize_
 
@@ -1060,13 +435,13 @@ contains
 
 ! !INPUT PARAMETERS:
 
-   type(ESMF_Clock),  intent(inout)   :: CLOCK  ! The clock
+   type(ESMF_Clock)                   :: CLOCK  ! The clock
 
 ! !OUTPUT PARAMETERS:
 
-   type(ESMF_GridComp), intent(inout) :: GC     ! Grid Component
-   type(ESMF_State), intent(inout)    :: IMPORT ! Import State
-   type(ESMF_State), intent(inout)    :: EXPORT ! Export State
+   type(ESMF_GridComp)                :: GC     ! Grid Component
+   type(ESMF_State)                   :: IMPORT ! Import State
+   type(ESMF_State)                   :: EXPORT ! Export State
    integer, intent(out)               :: rc     ! Error return code:
                                                 !  0 - all is well
                                                 !  1 -
@@ -1080,27 +455,25 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('Run_')
+   integer :: status
 
    type(AChem_State), pointer     :: self        ! Legacy state
    type(ESMF_Grid)                :: GRID        ! Grid
-   type(ESMF_Config)              :: CF          ! Universal Config
+   type(ESMF_Geom)                :: geom        ! Geometry (volcano cell indices)
 
-   type(MAPL_MetaComp), pointer   :: mgState     ! MAPL generic state
-   type(ESMF_Alarm)               :: run_alarm
-   logical                        :: run_alarm_ringing
-
-   integer                        :: i1, i2, im  ! 3D Dimensions
-   integer                        :: j1, j2, jm  !
+   integer                        :: i1, i2      ! 3D Dimensions
+   integer                        :: j1, j2      !
    integer                        :: km          !
 
-   real(ESMF_KIND_R4), pointer    :: lons(:,:)   ! Longitudes
-   real(ESMF_KIND_R4), pointer    :: lats(:,:)   ! Latitudes
+   real(ESMF_KIND_R4), allocatable :: lons(:,:)  ! Longitudes
+   real(ESMF_KIND_R4), allocatable :: lats(:,:)  ! Latitudes
+
+   integer, allocatable           :: volc_ii(:), volc_jj(:)
 
    integer                        :: nymd, nhms  ! date, time
    real                           :: cdt         ! time step in secs
 
-   character(len=ESMF_MAXSTR)     :: comp_name
+   character(len=:), allocatable  :: comp_name
 
    integer                        :: k, k1
 
@@ -1304,181 +677,156 @@ contains
    real, allocatable, dimension(:,:) :: cpl_H2SO4
 
 
-!  Declare pointers to IMPORT/EXPORT/INTERNAL states
-!  -------------------------------------------------
-#if(0)
-#include "ACHEM_DeclarePointer___.h"
-#endif
+!  Get my name
+!  -----------
+   call MAPL_GridCompGet(GC, name=comp_name, grid=GRID, geom=geom, _RC)
 
-!  Get my name and set-up traceback handle
-!  ---------------------------------------
-   call ESMF_GridCompGet(GC, name=comp_name, __RC__)
-   Iam = trim(comp_name) // '::' // trim(Iam)
+!  MAPL2 returned here unless ACHEM's run alarm (ACHEM_DT) rang, and turned
+!  the alarm off; MAPL3 calls Run_ only when the component's alarm rings.
 
-!  Get pointers to IMPORT/EXPORT/INTERNAL states
-!  ---------------------------------------------
-#if(0)
-   #include "ACHEM_GetPointer___.h"
-#else
+   call MAPL_GridCompTimerStart(GC, 'TOTAL', _RC)
+   call MAPL_GridCompTimerStart(GC, 'RUN',   _RC)
 
-#endif
-
-!  Get my internal MAPL_Generic state
-!  -----------------------------------
-   call MAPL_GetObjectFromGC(GC, mgState, __RC__)
-
-!  If it is time, update AChem state
-!  ---------------------------------
-   call MAPL_Get(mgState, runAlarm=run_alarm, _RC)
-   run_alarm_ringing = ESMF_AlarmIsRinging(run_alarm, __RC__)
-
-   if (run_alarm_ringing) then
-       call ESMF_AlarmRingerOff(run_alarm, __RC__)
-   else
-       RETURN_(ESMF_SUCCESS)
-   endif
-
-   call MAPL_TimerOn(mgState, 'TOTAL', __RC__)
-   call MAPL_TimerOn(mgState, 'RUN',   __RC__)
-
-!  Get parameters from generic state
-!  ----------------------------------
-   call MAPL_Get(mgState, LONS=lons, LATS=lats, __RC__)
+!  Grid coordinates (radians; MAPL2: MAPL_Get(LONS=, LATS=))
+!  ---------------------------------------------------------
+   call MAPL_GridGetCoordinates(GRID, longitudes=lons, latitudes=lats, _RC)
 
 !  Extract relevant runtime information
 !  ------------------------------------
-   call extract_(GC, CLOCK, self, GRID, CF, i1, i2, im, j1, j2, jm, km, nymd, nhms, cdt, __RC__)
+   call extract_(GC, CLOCK, self, i1, i2, j1, j2, km, nymd, nhms, cdt, _RC)
 
 
 !  Get Imports
 !  --------------
-   call MAPL_GetPointer(import, density_air, 'AIRDENS', __RC__)
-   call MAPL_GetPointer(import, delp,        'DELP',    __RC__)
-   call MAPL_GetPointer(import, ple,         'PLE',     __RC__)
-   call MAPL_GetPointer(import, temperature, 'T',       __RC__)
+   call MAPL_StateGetPointer(import, density_air, 'AIRDENS', _RC)
+   call MAPL_StateGetPointer(import, delp,        'DELP',    _RC)
+   call MAPL_StateGetPointer(import, ple,         'PLE',     _RC)
+   call MAPL_StateGetPointer(import, temperature, 'T',       _RC)
 
 
    if (self%mam_chem) then
-       call MAPL_GetPointer(import, cell_area,   'AREA',    __RC__)
-       call MAPL_GetPointer(import, zle,         'ZLE',     __RC__)
-       call MAPL_GetPointer(import, lwc,         'QLTOT',   __RC__)
-       call MAPL_GetPointer(import, fcld,        'FCLD',    __RC__)
+       call MAPL_StateGetPointer(import, cell_area,   'AREA',    _RC)
+       call MAPL_StateGetPointer(import, zle,         'ZLE',     _RC)
+       ! 0:km as in MAPL2: DryDeposition reads hghte(:,:,km-1) and hghte(:,:,km)
+       ! through a pointer dummy, which keeps the actual's bounds
+       call zero_based_edges(zle)
+       call MAPL_StateGetPointer(import, lwc,         'QLTOT',   _RC)
+       call MAPL_StateGetPointer(import, fcld,        'FCLD',    _RC)
 
-       call MAPL_GetPointer(import, u10n,        'U10N',    __RC__)
-       call MAPL_GetPointer(import, v10n,        'V10N',    __RC__)
+       call MAPL_StateGetPointer(import, u10n,        'U10N',    _RC)
+       call MAPL_StateGetPointer(import, v10n,        'V10N',    _RC)
 
-       call MAPL_GetPointer(import, tskin,       'TS',      __RC__)
+       call MAPL_StateGetPointer(import, tskin,       'TS',      _RC)
 
-       call MAPL_GetPointer(import, fr_ocean,    'FROCEAN', __RC__)
+       call MAPL_StateGetPointer(import, fr_ocean,    'FROCEAN', _RC)
 
-       call MAPL_GetPointer(import, oro,         'LWI',     __RC__)
-       call MAPL_GetPointer(import, shflux,      'SH',      __RC__)
-       call MAPL_GetPointer(import, ustar,       'USTAR',   __RC__)
-       call MAPL_GetPointer(import, z0h,         'Z0H',     __RC__)
-       call MAPL_GetPointer(import, pblh,        'ZPBL',    __RC__)
+       call MAPL_StateGetPointer(import, oro,         'LWI',     _RC)
+       call MAPL_StateGetPointer(import, shflux,      'SH',      _RC)
+       call MAPL_StateGetPointer(import, ustar,       'USTAR',   _RC)
+       call MAPL_StateGetPointer(import, z0h,         'Z0H',     _RC)
+       call MAPL_StateGetPointer(import, pblh,        'ZPBL',    _RC)
 
-       call MAPL_GetPointer(import, q_OH,        'OH',      __RC__)
-       call MAPL_GetPointer(import, q_NO3,       'NO3',     __RC__)
-       call MAPL_GetPointer(import, q_H2O2,      'H2O2',    __RC__)
-       call MAPL_GetPointer(import, q_O3,        'O3',      __RC__)
+       call MAPL_StateGetPointer(import, q_OH,        'OH',      _RC)
+       call MAPL_StateGetPointer(import, q_NO3,       'NO3',     _RC)
+       call MAPL_StateGetPointer(import, q_H2O2,      'H2O2',    _RC)
+       call MAPL_StateGetPointer(import, q_O3,        'O3',      _RC)
 
-       call MAPL_GetPointer(import, DMS_ocean, 'DMS_CONC_OCEAN', __RC__)
+       call MAPL_StateGetPointer(import, DMS_ocean, 'DMS_CONC_OCEAN', _RC)
 
-       call MAPL_GetPointer(import, SO2_emiss_bb,           'SO2_EMIS_FIRES',        __RC__)
-       call MAPL_GetPointer(import, SO2_emiss_nonenergy,    'SO2_EMIS_NONENERGY',    __RC__)
-       call MAPL_GetPointer(import, SO2_emiss_energy,       'SO2_EMIS_ENERGY',       __RC__)
-       call MAPL_GetPointer(import, SO2_emiss_shipping,     'SO2_EMIS_SHIPPING',     __RC__)
-       call MAPL_GetPointer(import, SO2_emiss_aviation_lto, 'SO2_EMIS_AIRCRAFT_LTO', __RC__)
-       call MAPL_GetPointer(import, SO2_emiss_aviation_cds, 'SO2_EMIS_AIRCRAFT_CDS', __RC__)
-       call MAPL_GetPointer(import, SO2_emiss_aviation_crs, 'SO2_EMIS_AIRCRAFT_CRS', __RC__)
+       call MAPL_StateGetPointer(import, SO2_emiss_bb,           'SO2_EMIS_FIRES',        _RC)
+       call MAPL_StateGetPointer(import, SO2_emiss_nonenergy,    'SO2_EMIS_NONENERGY',    _RC)
+       call MAPL_StateGetPointer(import, SO2_emiss_energy,       'SO2_EMIS_ENERGY',       _RC)
+       call MAPL_StateGetPointer(import, SO2_emiss_shipping,     'SO2_EMIS_SHIPPING',     _RC)
+       call MAPL_StateGetPointer(import, SO2_emiss_aviation_lto, 'SO2_EMIS_AIRCRAFT_LTO', _RC)
+       call MAPL_StateGetPointer(import, SO2_emiss_aviation_cds, 'SO2_EMIS_AIRCRAFT_CDS', _RC)
+       call MAPL_StateGetPointer(import, SO2_emiss_aviation_crs, 'SO2_EMIS_AIRCRAFT_CRS', _RC)
 
-       call MAPL_GetPointer(import, NH3_emiss,    'NH3_EMIS',      __RC__)
-       call MAPL_GetPointer(import, NH3_emiss_bb, 'NH3_EMIS_FIRE', __RC__)
+       call MAPL_StateGetPointer(import, NH3_emiss,    'NH3_EMIS',      _RC)
+       call MAPL_StateGetPointer(import, NH3_emiss_bb, 'NH3_EMIS_FIRE', _RC)
 
-       call MAPL_GetPointer(import, SOAG_emiss,   'SOAG_EMIS',     __RC__)
+       call MAPL_StateGetPointer(import, SOAG_emiss,   'SOAG_EMIS',     _RC)
    end if
 
    if (self%ocs_chem) then
-       call MAPL_GetPointer(import, tropp,           'TROPP',      __RC__)
-       call MAPL_GetPointer(import, q_O3p_STRATCHEM, 'O3P',        __RC__)
-       call MAPL_GetPointer(import, q_OH_STRATCHEM,  'OHSTRAT',    __RC__)
-       call MAPL_GetPointer(import, j_ocs,           'OCS_JRATE',  __RC__)
+       call MAPL_StateGetPointer(import, tropp,           'TROPP',      _RC)
+       call MAPL_StateGetPointer(import, q_O3p_STRATCHEM, 'O3P',        _RC)
+       call MAPL_StateGetPointer(import, q_OH_STRATCHEM,  'OHSTRAT',    _RC)
+       call MAPL_StateGetPointer(import, j_ocs,           'OCS_JRATE',  _RC)
    end if
 
    if (self%voc_chem) then
        if (.not. associated(q_OH)) then
-           call MAPL_GetPointer(import, q_OH,       'OH',         __RC__)
+           call MAPL_StateGetPointer(import, q_OH,       'OH',         _RC)
        end if
 
-       call MAPL_GetPointer(import, co_biomass_voc, 'CO_BIOMASS_VOC', __RC__)
-       call MAPL_GetPointer(import, co_bf_voc,      'CO_BF_VOC',      __RC__)
-       call MAPL_GetPointer(import, co_fs_voc,      'CO_FS_VOC',      __RC__)
+       call MAPL_StateGetPointer(import, co_biomass_voc, 'CO_BIOMASS_VOC', _RC)
+       call MAPL_StateGetPointer(import, co_bf_voc,      'CO_BF_VOC',      _RC)
+       call MAPL_StateGetPointer(import, co_fs_voc,      'CO_FS_VOC',      _RC)
    end if
 
 !  Get Exports
 !  -------------
    if (self%mam_chem) then
-       call MAPL_GetPointer(export, dry_dep_DMS,   'DRY_DEP_DMS',   __RC__)
-       call MAPL_GetPointer(export, dry_dep_MSA,   'DRY_DEP_MSA',   __RC__)
-       call MAPL_GetPointer(export, dry_dep_SO2,   'DRY_DEP_SO2',   __RC__)
-       call MAPL_GetPointer(export, dry_dep_H2SO4, 'DRY_DEP_H2SO4', __RC__)
-       call MAPL_GetPointer(export, dry_dep_NH3,   'DRY_DEP_NH3',   __RC__)
-       call MAPL_GetPointer(export, dry_dep_SOAG,  'DRY_DEP_SOAG',  __RC__)
+       call MAPL_StateGetPointer(export, dry_dep_DMS,   'DRY_DEP_DMS',   _RC)
+       call MAPL_StateGetPointer(export, dry_dep_MSA,   'DRY_DEP_MSA',   _RC)
+       call MAPL_StateGetPointer(export, dry_dep_SO2,   'DRY_DEP_SO2',   _RC)
+       call MAPL_StateGetPointer(export, dry_dep_H2SO4, 'DRY_DEP_H2SO4', _RC)
+       call MAPL_StateGetPointer(export, dry_dep_NH3,   'DRY_DEP_NH3',   _RC)
+       call MAPL_StateGetPointer(export, dry_dep_SOAG,  'DRY_DEP_SOAG',  _RC)
 
-       call MAPL_GetPointer(export, ddt_DMS_gas,   'DDT_DMS_gas',   __RC__)
-       call MAPL_GetPointer(export, ddt_MSA_gas,   'DDT_MSA_gas',   __RC__)
-       call MAPL_GetPointer(export, ddt_SO2_gas,   'DDT_SO2_gas',   __RC__)
-       call MAPL_GetPointer(export, ddt_H2SO4_gas, 'DDT_H2SO4_gas', __RC__)
-       call MAPL_GetPointer(export, ddt_NH3_gas,   'DDT_NH3_gas',   __RC__)
-       call MAPL_GetPointer(export, ddt_SOAG_gas,  'DDT_SOAG_gas',  __RC__)
+       call MAPL_StateGetPointer(export, ddt_DMS_gas,   'DDT_DMS_gas',   _RC)
+       call MAPL_StateGetPointer(export, ddt_MSA_gas,   'DDT_MSA_gas',   _RC)
+       call MAPL_StateGetPointer(export, ddt_SO2_gas,   'DDT_SO2_gas',   _RC)
+       call MAPL_StateGetPointer(export, ddt_H2SO4_gas, 'DDT_H2SO4_gas', _RC)
+       call MAPL_StateGetPointer(export, ddt_NH3_gas,   'DDT_NH3_gas',   _RC)
+       call MAPL_StateGetPointer(export, ddt_SOAG_gas,  'DDT_SOAG_gas',  _RC)
 
-       call MAPL_GetPointer(export, ddt_DMS_aq,    'DDT_DMS_aq',    __RC__)
-       call MAPL_GetPointer(export, ddt_MSA_aq,    'DDT_MSA_aq',    __RC__)
-       call MAPL_GetPointer(export, ddt_SO2_aq,    'DDT_SO2_aq',    __RC__)
-       call MAPL_GetPointer(export, ddt_H2SO4_aq,  'DDT_H2SO4_aq',  __RC__)
-       call MAPL_GetPointer(export, ddt_NH3_aq,    'DDT_NH3_aq',    __RC__)
-       call MAPL_GetPointer(export, ddt_SOAG_aq,   'DDT_SOAG_aq',   __RC__)
+       call MAPL_StateGetPointer(export, ddt_DMS_aq,    'DDT_DMS_aq',    _RC)
+       call MAPL_StateGetPointer(export, ddt_MSA_aq,    'DDT_MSA_aq',    _RC)
+       call MAPL_StateGetPointer(export, ddt_SO2_aq,    'DDT_SO2_aq',    _RC)
+       call MAPL_StateGetPointer(export, ddt_H2SO4_aq,  'DDT_H2SO4_aq',  _RC)
+       call MAPL_StateGetPointer(export, ddt_NH3_aq,    'DDT_NH3_aq',    _RC)
+       call MAPL_StateGetPointer(export, ddt_SOAG_aq,   'DDT_SOAG_aq',   _RC)
 
-       call MAPL_GetPointer(export, DMS_g_,        '_DMS_gas',      __RC__)
-       call MAPL_GetPointer(export, MSA_g_,        '_MSA_gas',      __RC__)
-       call MAPL_GetPointer(export, SO2_g_,        '_SO2_gas',      __RC__)
-       call MAPL_GetPointer(export, H2SO4_g_,      '_H2SO4_gas',    __RC__)
-       call MAPL_GetPointer(export, NH3_g_,        '_NH3_gas',      __RC__)
-       call MAPL_GetPointer(export, SOAG_g_,       '_SOAG_gas',     __RC__)
+       call MAPL_StateGetPointer(export, DMS_g_,        '_DMS_gas',      _RC)
+       call MAPL_StateGetPointer(export, MSA_g_,        '_MSA_gas',      _RC)
+       call MAPL_StateGetPointer(export, SO2_g_,        '_SO2_gas',      _RC)
+       call MAPL_StateGetPointer(export, H2SO4_g_,      '_H2SO4_gas',    _RC)
+       call MAPL_StateGetPointer(export, NH3_g_,        '_NH3_gas',      _RC)
+       call MAPL_StateGetPointer(export, SOAG_g_,       '_SOAG_gas',     _RC)
 
-       call MAPL_GetPointer(export, DMS_a_,        '_DMS_aq',       __RC__)
-       call MAPL_GetPointer(export, MSA_a_,        '_MSA_aq',       __RC__)
-       call MAPL_GetPointer(export, SO2_a_,        '_SO2_aq',       __RC__)
-       call MAPL_GetPointer(export, H2SO4_a_,      '_H2SO4_aq',     __RC__)
-       call MAPL_GetPointer(export, NH3_a_,        '_NH3_aq',       __RC__)
-       call MAPL_GetPointer(export, SOAG_a_,       '_SOAG_aq',      __RC__)
+       call MAPL_StateGetPointer(export, DMS_a_,        '_DMS_aq',       _RC)
+       call MAPL_StateGetPointer(export, MSA_a_,        '_MSA_aq',       _RC)
+       call MAPL_StateGetPointer(export, SO2_a_,        '_SO2_aq',       _RC)
+       call MAPL_StateGetPointer(export, H2SO4_a_,      '_H2SO4_aq',     _RC)
+       call MAPL_StateGetPointer(export, NH3_a_,        '_NH3_aq',       _RC)
+       call MAPL_StateGetPointer(export, SOAG_a_,       '_SOAG_aq',      _RC)
    end if
 
 !  Get Internals
 !  -------------
-   call MAPL_GetObjectFromGC(GC, mgState, __RC__)
-   call MAPL_Get(mgState, INTERNAL_ESMF_STATE=internal, __RC__)
+   call MAPL_GridCompGetInternalState(GC, internal, _RC)
 
    if (self%mam_chem) then
-       call MAPL_GetPointer(internal, q_DMS,    trim(comp_name)//'::'//'DMS',     __RC__)
-       call MAPL_GetPointer(internal, q_MSA,    trim(comp_name)//'::'//'MSA',     __RC__)
-       call MAPL_GetPointer(internal, q_SO2,    trim(comp_name)//'::'//'SO2',     __RC__)
-       call MAPL_GetPointer(internal, q_H2SO4,  trim(comp_name)//'::'//'H2SO4',   __RC__)
-       call MAPL_GetPointer(internal, q_NH3,    trim(comp_name)//'::'//'NH3',     __RC__)
-       call MAPL_GetPointer(internal, q_SOAG,   trim(comp_name)//'::'//'SOAG',    __RC__)
+       call MAPL_StateGetPointer(internal, q_DMS,    'DMS',     _RC)
+       call MAPL_StateGetPointer(internal, q_MSA,    'MSA',     _RC)
+       call MAPL_StateGetPointer(internal, q_SO2,    'SO2',     _RC)
+       call MAPL_StateGetPointer(internal, q_H2SO4,  'H2SO4',   _RC)
+       call MAPL_StateGetPointer(internal, q_NH3,    'NH3',     _RC)
+       call MAPL_StateGetPointer(internal, q_SOAG,   'SOAG',    _RC)
    end if
 
    if (self%ocs_chem) then
-       call MAPL_GetPointer(internal, q_OCS, trim(comp_name)//'::'//'OCS', __RC__)
+       call MAPL_StateGetPointer(internal, q_OCS, 'OCS', _RC)
    end if
 
    if (self%voc_chem) then
-       call MAPL_GetPointer(internal, q_VOCanth, trim(comp_name)//'::'//'VOC', __RC__)
-       call MAPL_GetPointer(internal, q_VOCbiob, trim(comp_name)//'::'//'VOCbiob', __RC__)
+       call MAPL_StateGetPointer(internal, q_VOCanth, 'VOC', _RC)
+       call MAPL_StateGetPointer(internal, q_VOCbiob, 'VOCbiob', _RC)
    end if
 
 
-   call MAPL_TimerOn(mgState, '-EMISSIONS', __RC__)
+   call MAPL_GridCompTimerStart(GC, '-EMISSIONS', _RC)
 
    UPDATE_VOLCANIC_EMISSIONS: if (self%mam_chem) then
 !  Update volcanic emissions if necessary (daily)
@@ -1496,22 +844,29 @@ contains
                                self%volc_SO2,                  &
                                self%volc_start,                &
                                self%volc_end,                  &
-                               __RC__)
+                               _RC)
 
        if (self%n_volcanoes > 0) then
-           if (associated(self%volc_i)) deallocate(self%volc_i, __STAT__)
-           allocate(self%volc_i(self%n_volcanoes), __STAT__)
+           if (associated(self%volc_i)) then
+              deallocate(self%volc_i, _STAT)
+           end if
+           allocate(self%volc_i(self%n_volcanoes), _STAT)
 
-           if (associated(self%volc_j)) deallocate(self%volc_j, __STAT__)
-           allocate(self%volc_j(self%n_volcanoes), __STAT__)
+           if (associated(self%volc_j)) then
+              deallocate(self%volc_j, _STAT)
+           end if
+           allocate(self%volc_j(self%n_volcanoes), _STAT)
 
-           ! get indices for volcanic emissions
-           call MAPL_GetHorzIJIndex(self%n_volcanoes,                      &
-                                    self%volc_i, self%volc_j,              &
-                                    grid = self%grid,                      &
-                                    lon = self%volc_lon * (MAPL_PI/180.0), &
-                                    lat = self%volc_lat * (MAPL_PI/180.0), &
-                                    __RC__)
+           ! get indices for volcanic emissions (local indices, -1 off this PE, as
+           ! MAPL2's MAPL_GetHorzIJIndex)
+           call MAPL_GeomGetHorzIJIndex(geom,                                  &
+                                        self%volc_lon * (MAPL_PI/180.0),       &
+                                        self%volc_lat * (MAPL_PI/180.0),       &
+                                        volc_ii, volc_jj,                      &
+                                        local_indices=.true., _RC)
+           self%volc_i = volc_ii
+           self%volc_j = volc_jj
+           deallocate(volc_ii, volc_jj, _STAT)
        end if
    end if
    end if UPDATE_VOLCANIC_EMISSIONS
@@ -1520,12 +875,12 @@ contains
 !  Impose diurnal cycle to the offline OH and NO3 monthly mean fields
 !  ------------------------------------------------------------------
    if (self%gas_phase_chem .or. self%voc_chem) then
-       allocate(q_OH_(i1:i2,j1:j2,km),  __STAT__)
+       allocate(q_OH_(i1:i2,j1:j2,km),  _STAT)
        q_OH_  = q_OH
    end if
 
    if (self%gas_phase_chem) then
-       allocate(q_NO3_(i1:i2,j1:j2,km), __STAT__)
+       allocate(q_NO3_(i1:i2,j1:j2,km), _STAT)
        q_NO3_ = q_NO3
    end if
 
@@ -1538,13 +893,13 @@ contains
 
 
        ! want to find the sum of the cos(sza) for use in scaling OH diurnal variation
-       allocate(sza(i1:i2,j1:j2),          __STAT__)
-       allocate(cos_sza(i1:i2,j1:j2),      __STAT__)
-       allocate(sum_cos_sza(i1:i2,j1:j2),  __STAT__)
-       allocate(day_time(i1:i2,j1:j2),     __STAT__)
-       allocate(night_time(i1:i2,j1:j2),   __STAT__)
-       allocate(f_day_time(i1:i2,j1:j2),   __STAT__)
-       allocate(f_night_time(i1:i2,j1:j2), __STAT__)
+       allocate(sza(i1:i2,j1:j2),          _STAT)
+       allocate(cos_sza(i1:i2,j1:j2),      _STAT)
+       allocate(sum_cos_sza(i1:i2,j1:j2),  _STAT)
+       allocate(day_time(i1:i2,j1:j2),     _STAT)
+       allocate(night_time(i1:i2,j1:j2),   _STAT)
+       allocate(f_day_time(i1:i2,j1:j2),   _STAT)
+       allocate(f_night_time(i1:i2,j1:j2), _STAT)
 
 
        x_hour = f_hour
@@ -1600,24 +955,24 @@ contains
            where(q_NO3_ < 0.0) q_NO3_ = 0.0
        end if
 
-       deallocate(sza,         __STAT__)
-       deallocate(cos_sza,     __STAT__)
-       deallocate(sum_cos_sza, __STAT__)
-       deallocate(day_time,    __STAT__)
-       deallocate(night_time,  __STAT__)
-       deallocate(f_day_time,   __STAT__)
-       deallocate(f_night_time, __STAT__)
+       deallocate(sza,         _STAT)
+       deallocate(cos_sza,     _STAT)
+       deallocate(sum_cos_sza, _STAT)
+       deallocate(day_time,    _STAT)
+       deallocate(night_time,  _STAT)
+       deallocate(f_day_time,   _STAT)
+       deallocate(f_night_time, _STAT)
    end if ! diurnal cycle of oxidants
 
    if (self%mam_chem .or. self%voc_chem) then
-   call MAPL_GetPointer(export, ptr3d, 'OH', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'OH', _RC)
    if (associated(ptr3d)) then
        ptr3d = q_OH_
    end if
    end if
 
    if (self%mam_chem) then
-   call MAPL_GetPointer(export, ptr3d, 'NO3', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'NO3', _RC)
    if (associated(ptr3d)) then
        ptr3d = q_NO3_
    end if
@@ -1647,7 +1002,7 @@ contains
 
 !  Sulfur emissions
 !  ----------------
-   allocate(flux_DMS(i1:i2,j1:j2),  __STAT__)
+   allocate(flux_DMS(i1:i2,j1:j2),  _STAT)
 
    call DMS_emissions(delp,        &
                       tskin,       &
@@ -1660,13 +1015,13 @@ contains
                       cdt,         &
                       rc)
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_DMS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_DMS', _RC)
    if (associated(ptr2d)) then
        ! convert from 'mol-DMS m-2 s-1' to 'kg-DMS m-2 s-1'
        ptr2d = mw_DMS * flux_DMS
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_S_DMS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_S_DMS', _RC)
    if (associated(ptr2d)) then
        ! convert from 'mol-DMS m-2 s-1' to 'kg-S m-2 s-1'
        ptr2d = mw_S * flux_DMS
@@ -1675,9 +1030,9 @@ contains
    deallocate(flux_DMS)
 
 
-   allocate(SO2_emiss_total(i1:i2,j1:j2),        __STAT__)
-   allocate(SO2_emiss_volc_expl(i1:i2,j1:j2),    __STAT__)
-   allocate(SO2_emiss_volc_nonexpl(i1:i2,j1:j2), __STAT__)
+   allocate(SO2_emiss_total(i1:i2,j1:j2),        _STAT)
+   allocate(SO2_emiss_volc_expl(i1:i2,j1:j2),    _STAT)
+   allocate(SO2_emiss_volc_nonexpl(i1:i2,j1:j2), _STAT)
 
    SO2_emiss_total        = 0.0
    SO2_emiss_volc_expl    = 0.0
@@ -1719,35 +1074,35 @@ contains
                       rc)
 
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_SO2', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_SO2', _RC)
    if (associated(ptr2d)) then
        ptr2d = SO2_emiss_total
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_S_SO2', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_S_SO2', _RC)
    if (associated(ptr2d)) then
        ptr2d = (mw_S/mw_SO2) * SO2_emiss_total
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_SO2_EXV', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_SO2_EXV', _RC)
    if (associated(ptr2d)) then
        ptr2d = SO2_emiss_volc_expl
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_SO2_NXV', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_SO2_NXV', _RC)
    if (associated(ptr2d)) then
        ptr2d = SO2_emiss_volc_nonexpl
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'EMIS_SO2_VOLC', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'EMIS_SO2_VOLC', _RC)
    if (associated(ptr2d)) then
        ptr2d = SO2_emiss_volc_expl + SO2_emiss_volc_nonexpl
    end if
 
 
-   deallocate(SO2_emiss_total,        __STAT__)
-   deallocate(SO2_emiss_volc_expl,    __STAT__)
-   deallocate(SO2_emiss_volc_nonexpl, __STAT__)
+   deallocate(SO2_emiss_total,        _STAT)
+   deallocate(SO2_emiss_volc_expl,    _STAT)
+   deallocate(SO2_emiss_volc_nonexpl, _STAT)
 
 
 !
@@ -1778,19 +1133,23 @@ contains
    end if UPDATE_VOC_EMISSIONS
 
 
-   call MAPL_TimerOff(mgState, '-EMISSIONS', __RC__)
+   call MAPL_GridCompTimerStop(GC, '-EMISSIONS', _RC)
 
 
 !  Dry deposition
 !  --------------
    UPDATE_CHEM_DRY_DEP: if (self%mam_chem) then
 
-   allocate(dry_dep_frequency(i1:i2,j1:j2), __STAT__)
-   allocate(dq(i1:i2,j1:j2),   __STAT__)
+   allocate(dry_dep_frequency(i1:i2,j1:j2), _STAT)
+   allocate(dq(i1:i2,j1:j2),   _STAT)
 
-   call DryDepositionGOCART(i1, i2, j1, j2, km, &
-                            temperature, density_air, zle, oro, ustar, &
-                            pblh, shflux, z0h, dry_dep_frequency, rc)
+   ! MAPL2 called Chem_Shared's DryDepositionGOCART, which took these three
+   ! constants from Chem_ConstMod; GOCART2G's DryDeposition is the same code
+   ! with the constants as arguments (porting notes, step 6)
+   call DryDeposition(km, &
+                      temperature, density_air, zle, oro, ustar, &
+                      pblh, shflux, chem_von_karman, chem_cpd, chem_grav, &
+                      z0h, dry_dep_frequency, rc)
 
    ! DMS - no dry dep
    if (associated(dry_dep_DMS)) &
@@ -1844,8 +1203,8 @@ contains
    if (associated(dry_dep_SOAG)) &
        dry_dep_SOAG = -dq / mw_air / cdt
 
-   deallocate(dry_dep_frequency, __STAT__)
-   deallocate(dq, __STAT__)
+   deallocate(dry_dep_frequency, _STAT)
+   deallocate(dq, _STAT)
 
    end if UPDATE_CHEM_DRY_DEP
 
@@ -1866,11 +1225,11 @@ contains
    end if
 
 
-   call MAPL_TimerOn(mgState, '-CHEMISTRY', __RC__)
+   call MAPL_GridCompTimerStart(GC, '-CHEMISTRY', _RC)
 
 !  Gas-phase chemistry
 !  -------------------
-   call MAPL_TimerOn(mgState, '--CHEMISTRY_GAS', __RC__)
+   call MAPL_GridCompTimerStart(GC, '--CHEMISTRY_GAS', _RC)
 
    UPDATE_CHEM_GAS_PHASE: if (self%mam_chem) then
 
@@ -1881,11 +1240,11 @@ contains
    if (associated(NH3_g_))   NH3_g_   = q_NH3
    if (associated(SOAG_g_))  SOAG_g_  = q_SOAG
 
-   allocate(cpl_NH3(i1:i2,j1:j2),   __STAT__)
-   allocate(cpl_DMS(i1:i2,j1:j2),   __STAT__)
-   allocate(cpl_MSA(i1:i2,j1:j2),   __STAT__)
-   allocate(cpl_SO2(i1:i2,j1:j2),   __STAT__)
-   allocate(cpl_H2SO4(i1:i2,j1:j2), __STAT__)
+   allocate(cpl_NH3(i1:i2,j1:j2),   _STAT)
+   allocate(cpl_DMS(i1:i2,j1:j2),   _STAT)
+   allocate(cpl_MSA(i1:i2,j1:j2),   _STAT)
+   allocate(cpl_SO2(i1:i2,j1:j2),   _STAT)
+   allocate(cpl_H2SO4(i1:i2,j1:j2), _STAT)
 
    cpl_NH3   = 0.0
    cpl_DMS   = 0.0
@@ -1938,91 +1297,91 @@ contains
    end if
 
    ! column integrated P+L tendencies due to gas phase chemistry
-   call MAPL_GetPointer(export, ptr2d, 'CPL_DMS_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_DMS_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_DMS * mw_DMS      ! 'kg-DMS m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_MSA_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_MSA_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_MSA * mw_MSA      ! 'kg-MSA m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_SO2_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_SO2_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_SO2 * mw_SO2      ! 'kg-SO2 m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_H2SO4_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_H2SO4_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_H2SO4 * mw_H2SO4  ! 'kg-H2SO4 m-2 s-1'
    end if
 
    ! column integrated P+L tendencies due to gas phase chemistry
-   call MAPL_GetPointer(export, ptr2d, 'CPL_S_DMS_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_S_DMS_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_DMS * mw_S        ! 'kg-S m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_S_MSA_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_S_MSA_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_MSA * mw_S        ! 'kg-S m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_S_SO2_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_S_SO2_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_SO2 * mw_S        ! 'kg-S m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_S_H2SO4_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_S_H2SO4_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_H2SO4 * mw_S      ! 'kg-S m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_S_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_S_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = (cpl_DMS + cpl_MSA + cpl_SO2 + cpl_H2SO4) * mw_S      ! 'kg-S m-2 s-1'
    end if
 
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_NH3_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_NH3_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_NH3 * mw_NH3      ! 'kg-NH3 m-2 s-1'
    end if
 
    ! column integrated P+L tendencies due to gas phase chemistry
-   call MAPL_GetPointer(export, ptr2d, 'CPL_N_NH3_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_N_NH3_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = cpl_NH3 * mw_N        ! 'kg-N m-2 s-1'
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'CPL_N_gas', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CPL_N_gas', _RC)
    if (associated(ptr2d)) then
        ptr2d = (cpl_NH3) * mw_N      ! 'kg-N m-2 s-1'
    end if
 
-   deallocate(cpl_NH3,   __STAT__)
-   deallocate(cpl_DMS,   __STAT__)
-   deallocate(cpl_MSA,   __STAT__)
-   deallocate(cpl_SO2,   __STAT__)
-   deallocate(cpl_H2SO4, __STAT__)
+   deallocate(cpl_NH3,   _STAT)
+   deallocate(cpl_DMS,   _STAT)
+   deallocate(cpl_MSA,   _STAT)
+   deallocate(cpl_SO2,   _STAT)
+   deallocate(cpl_H2SO4, _STAT)
 
    end if UPDATE_CHEM_GAS_PHASE
 
-   call MAPL_TimerOff(mgState, '--CHEMISTRY_GAS', __RC__)
+   call MAPL_GridCompTimerStop(GC, '--CHEMISTRY_GAS', _RC)
 
 
 !  Aqueous-phase chemistry
 !  -----------------------
-   call MAPL_TimerOn(mgState, '--CHEMISTRY_AQUEOUS', __RC__)
+   call MAPL_GridCompTimerStart(GC, '--CHEMISTRY_AQUEOUS', _RC)
 
    UPDATE_CHEM_AQU_PHASE: if (self%mam_chem) then
 
-   allocate(pSO4_aq(i1:i2,j1:j2,km),       __STAT__)
-   allocate(pNH4_aq(i1:i2,j1:j2,km),       __STAT__)
-   allocate(pSO4_aq_SO2(i1:i2,j1:j2,km),   __STAT__)
-   allocate(pSO4_aq_H2SO4(i1:i2,j1:j2,km), __STAT__)
-   allocate(pNH4_aq_NH3(i1:i2,j1:j2,km),   __STAT__)
+   allocate(pSO4_aq(i1:i2,j1:j2,km),       _STAT)
+   allocate(pNH4_aq(i1:i2,j1:j2,km),       _STAT)
+   allocate(pSO4_aq_SO2(i1:i2,j1:j2,km),   _STAT)
+   allocate(pSO4_aq_H2SO4(i1:i2,j1:j2,km), _STAT)
+   allocate(pNH4_aq_NH3(i1:i2,j1:j2,km),   _STAT)
 
    pSO4_aq       = 0.0
    pNH4_aq       = 0.0
@@ -2083,27 +1442,27 @@ contains
 
 
    ! total production in aqueous phase
-   call MAPL_GetPointer(export, ptr3d,  'pSO4_aq',  __RC__)
+   call MAPL_StateGetPointer(export, ptr3d,  'pSO4_aq',  _RC)
    if (associated(ptr3d)) ptr3d = pSO4_aq
 
-   call MAPL_GetPointer(export, ptr3d,  'pNH4_aq',  __RC__)
+   call MAPL_StateGetPointer(export, ptr3d,  'pNH4_aq',  _RC)
    if (associated(ptr3d)) ptr3d = pNH4_aq
 
    ! contributions of production pathways in aqueous phase
-   call MAPL_GetPointer(export, ptr3d,  'pSO4_aq_SO2',  __RC__)
+   call MAPL_StateGetPointer(export, ptr3d,  'pSO4_aq_SO2',  _RC)
    if (associated(ptr3d)) ptr3d = pSO4_aq_SO2
 
-   call MAPL_GetPointer(export, ptr3d,  'pSO4_aq_H2SO4',  __RC__)
+   call MAPL_StateGetPointer(export, ptr3d,  'pSO4_aq_H2SO4',  _RC)
    if (associated(ptr3d)) ptr3d = pSO4_aq_H2SO4
 
-   call MAPL_GetPointer(export, ptr3d,  'pNH4_aq_NH3',  __RC__)
+   call MAPL_StateGetPointer(export, ptr3d,  'pNH4_aq_NH3',  _RC)
    if (associated(ptr3d)) ptr3d = pNH4_aq_NH3
 
-   deallocate(pSO4_aq,       __STAT__)
-   deallocate(pNH4_aq,       __STAT__)
-   deallocate(pSO4_aq_SO2,   __STAT__)
-   deallocate(pSO4_aq_H2SO4, __STAT__)
-   deallocate(pNH4_aq_NH3,   __STAT__)
+   deallocate(pSO4_aq,       _STAT)
+   deallocate(pNH4_aq,       _STAT)
+   deallocate(pSO4_aq_SO2,   _STAT)
+   deallocate(pSO4_aq_H2SO4, _STAT)
+   deallocate(pNH4_aq_NH3,   _STAT)
 
 
 !!     call aqu_chemistry(ple,                   &
@@ -2124,10 +1483,10 @@ contains
 
    end if UPDATE_CHEM_AQU_PHASE
 
-   call MAPL_TimerOff(mgState, '--CHEMISTRY_AQUEOUS', __RC__)
+   call MAPL_GridCompTimerStop(GC, '--CHEMISTRY_AQUEOUS', _RC)
 
 
-   call MAPL_TimerOn(mgState, '--CHEMISTRY_VOC', __RC__)
+   call MAPL_GridCompTimerStart(GC, '--CHEMISTRY_VOC', _RC)
 
    ! If doing VOC chemistry by OH to create OA
    ! -----------------------------------------
@@ -2143,13 +1502,13 @@ contains
        allocate(q_OAanth(i1:i2,j1:j2,1:km), &
                 q_OAbiob(i1:i2,j1:j2,1:km), &
                 q_OAanthmmrd(i1:i2,j1:j2,1:km), &
-                q_OAbiobmmrd(i1:i2,j1:j2,1:km), __STAT__)
+                q_OAbiobmmrd(i1:i2,j1:j2,1:km), _STAT)
 
        allocate(dVOC(i1:i2,j1:j2,1:km), &
                 dOAanth(i1:i2,j1:j2,1:km), &
                 dOAbiob(i1:i2,j1:j2,1:km), &
                 fanth(i1:i2,j1:j2,1:km), &
-                rk_OA_OH(i1:i2,j1:j2,1:km),__STAT__)
+                rk_OA_OH(i1:i2,j1:j2,1:km),_STAT)
 
        q_OAanth     = 0.0
        q_OAanthmmrd = 0.0
@@ -2185,26 +1544,26 @@ contains
        q_OAanth = dOAanth*density_air            ! kg m-3 s-1
        q_OAbiob = dOAbiob*density_air            ! kg m-3 s-1
 
-       call MAPL_GetPointer(export, ptr3d, 'pSOA_ANTHRO_VOC', __RC__)
+       call MAPL_StateGetPointer(export, ptr3d, 'pSOA_ANTHRO_VOC', _RC)
        if (associated(ptr3d)) ptr3d = q_OAanth
 
-       call MAPL_GetPointer(export, ptr3d,  'pSOA_BIOB_VOC', __RC__)
+       call MAPL_StateGetPointer(export, ptr3d,  'pSOA_BIOB_VOC', _RC)
        if (associated(ptr3d)) ptr3d = q_OAbiob
 
-       call MAPL_GetPointer(export, ptr3d, 'pSOA_ANTHRO_VOC_MMRday', __RC__)
+       call MAPL_StateGetPointer(export, ptr3d, 'pSOA_ANTHRO_VOC_MMRday', _RC)
        if (associated(ptr3d)) ptr3d = q_OAanthmmrd
 
-       call MAPL_GetPointer(export, ptr3d, 'pSOA_BIOB_VOC_MMRday', __RC__)
+       call MAPL_StateGetPointer(export, ptr3d, 'pSOA_BIOB_VOC_MMRday', _RC)
        if (associated(ptr3d)) ptr3d = q_OAbiobmmrd
 
-       deallocate(q_OAanth, q_OAbiob, q_OAanthmmrd, q_OAbiobmmrd, __STAT__)
-       deallocate(dVOC, dOAanth, dOAbiob, fanth, rk_OA_OH, __STAT__)
+       deallocate(q_OAanth, q_OAbiob, q_OAanthmmrd, q_OAbiobmmrd, _STAT)
+       deallocate(dVOC, dOAanth, dOAbiob, fanth, rk_OA_OH, _STAT)
    end if OPTIONAL_VOC_CHEMISTRY
 
-   call MAPL_TimerOff(mgState, '--CHEMISTRY_VOC', __RC__)
+   call MAPL_GridCompTimerStop(GC, '--CHEMISTRY_VOC', _RC)
 
 
-   call MAPL_TimerOn(mgState, '--CHEMISTRY_OCS', __RC__)
+   call MAPL_GridCompTimerStart(GC, '--CHEMISTRY_OCS', _RC)
 
    OCS_CHEMISTRY_STRATOSPHERE: if (self%ocs_chem) then
 
@@ -2216,7 +1575,7 @@ contains
                 lOCS_OH(i1:i2,j1:j2,km),       &
                 lOCS_O3p(i1:i2,j1:j2,km),      &
                 lOCS_jOCS(i1:i2,j1:j2,km),     &
-                __STAT__)
+                _STAT)
 
        call ocs_chemistry(ple,             &
                           temperature,     &
@@ -2238,36 +1597,40 @@ contains
                           cdt,             &
                           rc)
 
-      call MAPL_GetPointer(export, ptr3d, 'pSO2_OCS', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'pSO2_OCS', _RC)
        if (associated(ptr3d)) ptr3d = pSO2_OCS
-      call MAPL_GetPointer(export, ptr3d, 'pSO2_OCS_OH', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'pSO2_OCS_OH', _RC)
        if (associated(ptr3d)) ptr3d = pSO2_OCS_OH
-      call MAPL_GetPointer(export, ptr3d, 'pSO2_OCS_O3p', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'pSO2_OCS_O3p', _RC)
        if (associated(ptr3d)) ptr3d = pSO2_OCS_O3p
-      call MAPL_GetPointer(export, ptr3d, 'pSO2_OCS_jOCS', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'pSO2_OCS_jOCS', _RC)
        if (associated(ptr3d)) ptr3d = pSO2_OCS_jOCS
-      call MAPL_GetPointer(export, ptr3d, 'lOCS', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'lOCS', _RC)
        if (associated(ptr3d)) ptr3d = lOCS
-      call MAPL_GetPointer(export, ptr3d, 'lOCS_OH', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'lOCS_OH', _RC)
        if (associated(ptr3d)) ptr3d = lOCS_OH
-      call MAPL_GetPointer(export, ptr3d, 'lOCS_O3p', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'lOCS_O3p', _RC)
        if (associated(ptr3d)) ptr3d = lOCS_O3p
-      call MAPL_GetPointer(export, ptr3d, 'lOCS_jOCS', __RC__)
+      call MAPL_StateGetPointer(export, ptr3d, 'lOCS_jOCS', _RC)
        if (associated(ptr3d)) ptr3d = lOCS_jOCS
 
       deallocate(pSO2_OCS, pSO2_OCS_OH, pSO2_OCS_O3p, pSO2_OCS_jOCS, &
-                 lOCS, lOCS_OH, lOCS_O3p, lOCS_jOCS, __STAT__)
+                 lOCS, lOCS_OH, lOCS_O3p, lOCS_jOCS, _STAT)
 
    end if OCS_CHEMISTRY_STRATOSPHERE
 
-   call MAPL_TimerOff(mgState, '--CHEMISTRY_OCS', __RC__)
+   call MAPL_GridCompTimerStop(GC, '--CHEMISTRY_OCS', _RC)
 
 
    ! could be used by the full and/or VOC chemistry mechanisms
-   if (allocated(q_OH_ )) deallocate(q_OH_ , __STAT__)
-   if (allocated(q_NO3_)) deallocate(q_NO3_, __STAT__)
+   if (allocated(q_OH_ )) then
+      deallocate(q_OH_ , _STAT)
+   end if
+   if (allocated(q_NO3_)) then
+      deallocate(q_NO3_, _STAT)
+   end if
 
-   call MAPL_TimerOff(mgState, '-CHEMISTRY', __RC__)
+   call MAPL_GridCompTimerStop(GC, '-CHEMISTRY', _RC)
 
 
 !  Diagnostics
@@ -2276,32 +1639,32 @@ contains
 
 !  3D concentrations in units '# molecules-constituent m-3'
 !  -----------------------------------------------
-   call MAPL_GetPointer(export, ptr3d, 'CONC_DMS', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'CONC_DMS', _RC)
    if (associated(ptr3d)) then
        ptr3d = (N_avog / mw_air) * density_air(:,:,:) * q_DMS(:,:,:)
    end if
 
-   call MAPL_GetPointer(export, ptr3d, 'CONC_MSA', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'CONC_MSA', _RC)
    if (associated(ptr3d)) then
        ptr3d = (N_avog / mw_air) * density_air(:,:,:) * q_MSA(:,:,:)
    end if
 
-   call MAPL_GetPointer(export, ptr3d, 'CONC_SO2', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'CONC_SO2', _RC)
    if (associated(ptr3d)) then
        ptr3d = (N_avog / mw_air) * density_air(:,:,:) * q_SO2(:,:,:)
    end if
 
-   call MAPL_GetPointer(export, ptr3d, 'CONC_H2SO4', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'CONC_H2SO4', _RC)
    if (associated(ptr3d)) then
        ptr3d = (N_avog / mw_air) * density_air(:,:,:) * q_H2SO4(:,:,:)
    end if
 
-   call MAPL_GetPointer(export, ptr3d, 'CONC_NH3', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'CONC_NH3', _RC)
    if (associated(ptr3d)) then
        ptr3d = (N_avog / mw_air) * density_air(:,:,:) * q_NH3(:,:,:)
    end if
 
-   call MAPL_GetPointer(export, ptr3d, 'CONC_SOAG', __RC__)
+   call MAPL_StateGetPointer(export, ptr3d, 'CONC_SOAG', _RC)
    if (associated(ptr3d)) then
        ptr3d = (N_avog / mw_air) * density_air(:,:,:) * q_SOAG(:,:,:)
    end if
@@ -2309,32 +1672,32 @@ contains
 
 !  Near-surface concentrations in units '# molecules-constituent m-3'
 !  --------------------------------------------------------
-   call MAPL_GetPointer(export, ptr2d, 'SFC_CONC_DMS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'SFC_CONC_DMS', _RC)
    if (associated(ptr2d)) then
        ptr2d = (N_avog / mw_air) * density_air(:,:,km) * q_DMS(:,:,km)
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'SFC_CONC_MSA', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'SFC_CONC_MSA', _RC)
    if (associated(ptr2d)) then
        ptr2d = (N_avog / mw_air) * density_air(:,:,km) * q_MSA(:,:,km)
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'SFC_CONC_SO2', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'SFC_CONC_SO2', _RC)
    if (associated(ptr2d)) then
        ptr2d = (N_avog / mw_air) * density_air(:,:,km) * q_SO2(:,:,km)
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'SFC_CONC_H2SO4', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'SFC_CONC_H2SO4', _RC)
    if (associated(ptr2d)) then
        ptr2d = (N_avog / mw_air) * density_air(:,:,km) * q_H2SO4(:,:,km)
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'SFC_CONC_NH3', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'SFC_CONC_NH3', _RC)
    if (associated(ptr2d)) then
        ptr2d = (N_avog / mw_air) * density_air(:,:,km) * q_NH3(:,:,km)
    end if
 
-   call MAPL_GetPointer(export, ptr2d, 'SFC_CONC_SOAG', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'SFC_CONC_SOAG', _RC)
    if (associated(ptr2d)) then
        ptr2d = (N_avog / mw_air) * density_air(:,:,km) * q_SOAG(:,:,km)
    end if
@@ -2342,101 +1705,101 @@ contains
 
 !  Column mass densities
 !  ---------------------
-   allocate(cmd_S(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_S(i1:i2,j1:j2), _STAT)
    cmd_S = 0.0
 
    ! column mass density of DMS in 'kg-DMS m-2' and 'kg-S m-2'
-   allocate(cmd_DMS(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_DMS(i1:i2,j1:j2), _STAT)
    cmd_DMS = ((mw_DMS/mw_air) / g_earth) * sum(q_DMS*delp, dim=3)
    cmd_S = cmd_S + (mw_S/mw_DMS) * cmd_DMS
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_DMS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_DMS', _RC)
    if (associated(ptr2d)) ptr2d = cmd_DMS
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_S_DMS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_S_DMS', _RC)
    if (associated(ptr2d)) ptr2d = (mw_S/mw_DMS) * cmd_DMS
 
-   deallocate(cmd_DMS, __STAT__)
+   deallocate(cmd_DMS, _STAT)
 
    ! column mass density of MSA in 'kg-MSA m-2' and 'kg-S m-2'
-   allocate(cmd_MSA(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_MSA(i1:i2,j1:j2), _STAT)
    cmd_MSA = ((mw_MSA/mw_air) / g_earth) * sum(q_MSA*delp, dim=3)
    cmd_S = cmd_S + (mw_S/mw_MSA) * cmd_MSA
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_MSA', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_MSA', _RC)
    if (associated(ptr2d)) ptr2d = cmd_MSA
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_S_MSA', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_S_MSA', _RC)
    if (associated(ptr2d)) ptr2d = (mw_S/mw_MSA) * cmd_MSA
 
-   deallocate(cmd_MSA, __STAT__)
+   deallocate(cmd_MSA, _STAT)
 
 
    ! column mass density of SO2 in 'kg-SO2 m-2' and 'kg-S m-2'
-   allocate(cmd_SO2(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_SO2(i1:i2,j1:j2), _STAT)
    cmd_SO2 = ((mw_SO2/mw_air) / g_earth) * sum(q_SO2*delp, dim=3)
    cmd_S = cmd_S + (mw_S/mw_SO2) * cmd_SO2
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_SO2', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_SO2', _RC)
    if (associated(ptr2d)) ptr2d = cmd_SO2
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_S_SO2', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_S_SO2', _RC)
    if (associated(ptr2d)) ptr2d = (mw_S/mw_SO2) * cmd_so2
 
-   deallocate(cmd_SO2, __STAT__)
+   deallocate(cmd_SO2, _STAT)
 
    ! column mass density of H2SO4 in 'kg-H2SO4 m-2' and 'kg-S m-2'
-   allocate(cmd_H2SO4(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_H2SO4(i1:i2,j1:j2), _STAT)
    cmd_H2SO4 = ((mw_H2SO4/mw_air) / g_earth) * sum(q_H2SO4*delp, dim=3)
    cmd_S = cmd_S + (mw_S/mw_H2SO4) * cmd_H2SO4
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_H2SO4', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_H2SO4', _RC)
    if (associated(ptr2d)) ptr2d = cmd_H2SO4
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_S_H2SO4', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_S_H2SO4', _RC)
    if (associated(ptr2d)) ptr2d = (mw_S/mw_H2SO4) * cmd_H2SO4
 
-   deallocate(cmd_H2SO4, __STAT__)
+   deallocate(cmd_H2SO4, _STAT)
 
    ! column mass density of sulfur (S) in trace gases (DMS, MSA, SO2, H2SO4)
-   call MAPL_GetPointer(export, ptr2d, 'CMD_S_GAS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_S_GAS', _RC)
    if (associated(ptr2d)) ptr2d = cmd_S
 
-   deallocate(cmd_S, __STAT__)
+   deallocate(cmd_S, _STAT)
 
 
-   allocate(cmd_N(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_N(i1:i2,j1:j2), _STAT)
    cmd_N = 0.0
 
-   allocate(cmd_NH3(i1:i2,j1:j2), __STAT__)
+   allocate(cmd_NH3(i1:i2,j1:j2), _STAT)
    cmd_NH3 = ((mw_NH3/mw_air) / g_earth) * sum(q_NH3*delp, dim=3)
    cmd_N = cmd_N + (mw_N/mw_NH3) * cmd_NH3
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_NH3', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_NH3', _RC)
    if (associated(ptr2d)) ptr2d = cmd_NH3
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_N_NH3', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_N_NH3', _RC)
    if (associated(ptr2d)) ptr2d = (mw_N/mw_NH3) * cmd_NH3
 
-   deallocate(cmd_NH3, __STAT__)
+   deallocate(cmd_NH3, _STAT)
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_N_GAS', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_N_GAS', _RC)
    if (associated(ptr2d)) ptr2d = cmd_N
 
-   deallocate(cmd_N,   __STAT__)
+   deallocate(cmd_N,   _STAT)
 
 
-   call MAPL_GetPointer(export, ptr2d, 'CMD_SOAG', __RC__)
+   call MAPL_StateGetPointer(export, ptr2d, 'CMD_SOAG', _RC)
    if (associated(ptr2d)) ptr2d = ((mw_SOAg/mw_air) / g_earth) * sum(q_SOAG*delp, dim=3)
 
    end if UPDATE_CHEM_DIAGNOSTICS
 
 !  All done
 !  --------
-   call MAPL_TimerOff(mgState, 'RUN',   __RC__)
-   call MAPL_TimerOff(mgState, 'TOTAL', __RC__)
+   call MAPL_GridCompTimerStop(GC, 'RUN',   _RC)
+   call MAPL_GridCompTimerStop(GC, 'TOTAL', _RC)
 
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
 
    end subroutine Run_
 
@@ -2458,13 +1821,13 @@ contains
 
 ! !INPUT PARAMETERS:
 
-   type(ESMF_Clock),  intent(inout)   :: CLOCK  ! The clock
+   type(ESMF_Clock)                   :: CLOCK  ! The clock
 
 ! !OUTPUT PARAMETERS:
 
-   type(ESMF_GridComp), intent(inout) :: gc     ! Grid Component
-   type(ESMF_State), intent(inout)    :: IMPORT ! Import State
-   type(ESMF_State), intent(inout)    :: EXPORT ! Export State
+   type(ESMF_GridComp)                :: gc     ! Grid Component
+   type(ESMF_State)                   :: IMPORT ! Import State
+   type(ESMF_State)                   :: EXPORT ! Export State
    integer, intent(out)               :: rc     ! Error return code:
                                                 !  0 - all is well
                                                 !  1 -
@@ -2478,80 +1841,75 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('Finalize_')
+    integer :: status
 
     type(AChem_State), pointer     :: self        ! Legacy state
-    type(ESMF_Grid)                :: GRID        ! Grid
-    type(ESMF_Config)              :: CF          ! Universal Config
 
-    integer                        :: i1, i2, im  ! 3D Dimensions
-    integer                        :: j1, j2, jm  !
-    integer                        :: km          !
-
-    integer                        :: nymd, nhms  ! date, time
-    real                           :: cdt         ! time step in secs
-
-    character(len=ESMF_MAXSTR)     :: COMP_NAME
-
-!  Get my name and set-up traceback handle
-!  ---------------------------------------
-   call ESMF_GridCompGet( GC, name=comp_name, __RC__ )
-   Iam = trim(comp_name) // '::' // trim(Iam)
-
-!  Finalize MAPL Generic
-!  ---------------------
-    call MAPL_GenericFinalize ( GC, IMPORT, EXPORT, CLOCK,  __RC__ )
-
-!  Extract relevant runtime information
-!  ------------------------------------
-   call extract_(GC, CLOCK, self, GRID, CF, i1, i2, im, j1, j2, jm, km, nymd, nhms, cdt, __RC__)
+!  Private state
+!  -------------
+   _GET_NAMED_PRIVATE_STATE(GC, AChem_State, PRIVATE_STATE, self)
 
 
 !  Free memory used to hold point volcanic emissions
 !  -------------------------------------------------
-   if (associated(self%volc_lat))    deallocate(self%volc_lat,   __STAT__)
-   if (associated(self%volc_lon))    deallocate(self%volc_lon,   __STAT__)
-   if (associated(self%volc_SO2))    deallocate(self%volc_SO2,   __STAT__)
-   if (associated(self%volc_elev))   deallocate(self%volc_elev,  __STAT__)
-   if (associated(self%volc_cloud))  deallocate(self%volc_cloud, __STAT__)
-   if (associated(self%volc_i))      deallocate(self%volc_i,     __STAT__)
-   if (associated(self%volc_j))      deallocate(self%volc_j,     __STAT__)
+   if (associated(self%volc_lat)) then
+      deallocate(self%volc_lat,   _STAT)
+   end if
+   if (associated(self%volc_lon)) then
+      deallocate(self%volc_lon,   _STAT)
+   end if
+   if (associated(self%volc_SO2)) then
+      deallocate(self%volc_SO2,   _STAT)
+   end if
+   if (associated(self%volc_elev)) then
+      deallocate(self%volc_elev,  _STAT)
+   end if
+   if (associated(self%volc_cloud)) then
+      deallocate(self%volc_cloud, _STAT)
+   end if
+   if (associated(self%volc_i)) then
+      deallocate(self%volc_i,     _STAT)
+   end if
+   if (associated(self%volc_j)) then
+      deallocate(self%volc_j,     _STAT)
+   end if
 
 
 !  Free memory used to hold the internal copy of H2O2
 !  --------------------------------------------------
-   if (associated(self%h2o2))        deallocate(self%h2o2,       __STAT__)
+   if (associated(self%h2o2)) then
+      deallocate(self%h2o2,       _STAT)
+   end if
 
-
-!  Free memory for the internal the private state
-!  ----------------------------------------------
-   deallocate(self, __STAT__)
+!  The private state itself belongs to MAPL (_SET_NAMED_PRIVATE_STATE); MAPL2
+!  deallocated it here.
 
 !  All done
 !  --------
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
+   _UNUSED_DUMMY(import)
+   _UNUSED_DUMMY(export)
+   _UNUSED_DUMMY(clock)
 
  end SUBROUTINE Finalize_
 
 !.......................................................................
 
  subroutine extract_(GC, CLOCK, &
-                         myState, GRID, CF, &
-                         i1, i2, im,        &
-                         j1, j2, jm,        &
+                         myState,           &
+                         i1, i2,            &
+                         j1, j2,            &
                          km,                &
                          nymd, nhms,        &
                          cdt, rc)
 
-    type(ESMF_GridComp), intent(INout)  :: GC           ! Grid Comp object
+    type(ESMF_GridComp), intent(inout)  :: GC           ! Grid Comp object
     type(ESMF_Clock), intent(in)        :: CLOCK        ! Clock
 
     type(AChem_State), pointer          :: myState      ! Legacy state
-    type(ESMF_Grid),     intent(out)    :: GRID         ! Grid
-    type(ESMF_Config),   intent(out)    :: CF           ! Universal Config
 
-    integer, intent(out)                :: i1, i2, im   ! Dist grid indices
-    integer, intent(out)                :: j1, j2, jm   !
+    integer, intent(out)                :: i1, i2       ! Dist grid indices
+    integer, intent(out)                :: j1, j2       !
     integer, intent(out)                :: km           !
 
     integer, intent(out)                :: nymd, nhms   ! date, time
@@ -2560,85 +1918,40 @@ contains
 
 !                            ---
 
-    __Iam__('extract_')
+    integer :: status
 
-    character(len=ESMF_MAXSTR)          :: comp_name
-
-    type(MAPL_MetaComp), pointer        :: mgState      ! MAPL generic state
-    type(AChem_Wrap)                    :: wrap
-
-    integer, dimension(3)               :: dims
-
-    type(ESMF_Alarm)                    :: run_alarm
-    type(ESMF_TimeInterval)             :: ring_interval
-    real(ESMF_KIND_R8)                  :: time_step
-
+    type(ESMF_Grid)                     :: grid
     type(ESMF_Time)                     :: time
     integer                             :: iyr, imm, idd, ihr, imn, isc
 
-    integer                             :: lm
-
-
-!   Get my name and set-up traceback handle
-!   ---------------------------------------
-    call ESMF_GridCompGet(GC, name=comp_name, __RC__)
-    Iam = trim(comp_name) // '::' // trim(Iam)
-
-    rc = 0
-
-!   Get my internal MAPL_Generic state
-!   -----------------------------------
-    call MAPL_GetObjectFromGC(GC, mgState, __RC__)
 
 !   Get my internal state
 !   ---------------------
-    call ESMF_UserCompGetInternalState(GC, 'AChem_State', wrap, STATUS)
-    VERIFY_(STATUS)
-    myState => wrap%ptr
+    _GET_NAMED_PRIVATE_STATE(GC, AChem_State, PRIVATE_STATE, myState)
 
-!   Get the configuration
-!   ---------------------
-    call ESMF_GridCompGet(GC, config=CF, __RC__)
-
-!   Get time step
-!   -------------
-    call MAPL_Get(mgState, RunAlarm=run_alarm, __RC__)
-    call ESMF_AlarmGet(run_alarm, ringInterval=ring_interval, __RC__)
-
-    call ESMF_TimeIntervalGet(ring_interval, s_r8=time_step, __RC__)
-    cdt = real(time_step)
+!   Get time step: the component's clock step, which MAPL3 sets from the
+!   component's run interval (MAPL2: the ring interval of the run alarm, ACHEM_DT)
+!   ------------------------------------------------------------------------------
+    call MAPL_ClockGet(CLOCK, dt=cdt, _RC)
 
 !   Extract time as simple integers from clock
 !   ------------------------------------------
-    call ESMF_ClockGet(CLOCK, currTime=time, __RC__)
-    call ESMF_TimeGet(TIME, yy=iyr, mm=imm, dd=idd, h=ihr,   m=imn,  s=isc, __RC__)
+    call ESMF_ClockGet(CLOCK, currTime=time, _RC)
+    call ESMF_TimeGet(TIME, yy=iyr, mm=imm, dd=idd, h=ihr,   m=imn,  s=isc, _RC)
 
-    call MAPL_PackTime(nymd, iyr, imm, idd)
-    call MAPL_PackTime(nhms, ihr, imn, isc)
-
-!   Extract the ESMF Grid
-!   ---------------------
-    call ESMF_GridCompGet(GC, grid=GRID, __RC__)
+    ! MAPL2's MAPL_PackTime
+    nymd = iyr*10000 + imm*100 + idd
+    nhms = ihr*10000 + imn*100 + isc
 
 !   Local dimensions
 !   ----------------
-    call MAPL_GridGet ( grid, globalCellCountPerDim=DIMS, __RC__)
-
-    im = dims(1)
-    jm = dims(2)
-    lm = dims(3)
-
-    call ESMF_GridGet(GRID, localDE=0, &
-                            staggerloc=ESMF_STAGGERLOC_CENTER, &
-                            computationalCount=dims, __RC__)
+    call MAPL_GridCompGet(GC, grid=grid, num_levels=km, _RC)
+    call MAPL_GridGet(grid, im=i2, jm=j2, _RC)
     i1 = 1
     j1 = 1
-    i2 = dims(1)
-    j2 = dims(2)
-    km = dims(3)
 
 
-    RETURN_(ESMF_SUCCESS)
+    _RETURN(_SUCCESS)
 
  end subroutine extract_
 
@@ -2689,19 +2002,33 @@ contains
    type(ESMF_Config)              :: cf
    real, pointer, dimension(:)    :: vData
 
-                     __Iam__('GetVolcDailyTables')
+                     integer :: status
 
    STATUS = ESMF_SUCCESS
 
 !  If previous instance of volcano point data tables exist, deallocate it
 !  to get the correct number of elements
-   if (associated(vLat))   deallocate(vLat,   __STAT__)
-   if (associated(vLon))   deallocate(vLon,   __STAT__)
-   if (associated(vSO2))   deallocate(vSO2,   __STAT__)
-   if (associated(vElev))  deallocate(vElev,  __STAT__)
-   if (associated(vCloud)) deallocate(vCloud, __STAT__)
-   if (associated(vStart)) deallocate(vStart, __STAT__)
-   if (associated(vEnd))   deallocate(vEnd,   __STAT__)
+   if (associated(vLat)) then
+      deallocate(vLat,   _STAT)
+   end if
+   if (associated(vLon)) then
+      deallocate(vLon,   _STAT)
+   end if
+   if (associated(vSO2)) then
+      deallocate(vSO2,   _STAT)
+   end if
+   if (associated(vElev)) then
+      deallocate(vElev,  _STAT)
+   end if
+   if (associated(vCloud)) then
+      deallocate(vCloud, _STAT)
+   end if
+   if (associated(vStart)) then
+      deallocate(vStart, _STAT)
+   end if
+   if (associated(vEnd)) then
+      deallocate(vEnd,   _STAT)
+   end if
 
    nVolcPts = 0
 
@@ -2716,32 +2043,32 @@ contains
    call StrTemplate(fname, trim(volc_emiss_file), xid='unknown', nymd=nymd_volc, nhms=nhms_volc)
 
    cf = ESMF_ConfigCreate()
-   call ESMF_ConfigLoadFile(cf, fileName=trim(fname), __RC__)
-   call ESMF_ConfigGetDim(cf, nLines, nCols, LABEL='volcano::', __RC__)
+   call ESMF_ConfigLoadFile(cf, fileName=trim(fname), _RC)
+   call ESMF_ConfigGetDim(cf, nLines, nCols, LABEL='volcano::', _RC)
 
    nVolcPts = nLines
 
    PARSE_DATA: if (nVolcPts > 0) then
-       call ESMF_ConfigFindLabel(cf, 'volcano::', __RC__)
+       call ESMF_ConfigFindLabel(cf, 'volcano::', _RC)
 
-       allocate(vData(nCols),   __STAT__)
+       allocate(vData(nCols),   _STAT)
 
-       allocate(vLat(nLines),   __STAT__)
-       allocate(vLon(nLines),   __STAT__)
-       allocate(vSO2(nLines),   __STAT__)
-       allocate(vElev(nLines),  __STAT__)
-       allocate(vStart(nLines), __STAT__)
-       allocate(vEnd(nLines),   __STAT__)
-       allocate(vCloud(nLines), __STAT__)
+       allocate(vLat(nLines),   _STAT)
+       allocate(vLon(nLines),   _STAT)
+       allocate(vSO2(nLines),   _STAT)
+       allocate(vElev(nLines),  _STAT)
+       allocate(vStart(nLines), _STAT)
+       allocate(vEnd(nLines),   _STAT)
+       allocate(vCloud(nLines), _STAT)
 
        vStart = -1
        vEnd   = -1
 
        do i = 1, nLines
-           call ESMF_ConfigNextLine(cf, __RC__)
+           call ESMF_ConfigNextLine(cf, _RC)
 
            do j = 1, nCols
-               call ESMF_ConfigGetAttribute(cf, vData(j), default=-1.0, __RC__)
+               call ESMF_ConfigGetAttribute(cf, vData(j), default=-1.0, _RC)
            end do
 
            vLat(i)    = vData(1)
@@ -2758,11 +2085,11 @@ contains
        where(vEnd   < 0) vEnd   = 240000
    end if PARSE_DATA
 
-   call ESMF_ConfigDestroy(cf, __RC__)
+   call ESMF_ConfigDestroy(cf, _RC)
 
-   deallocate(vData, __STAT__)
+   deallocate(vData, _STAT)
 
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
 
  end subroutine GetVolcDailyTables
 
@@ -2858,7 +2185,7 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('gas_chemistry')
+                              integer :: status
 
    ! parameters
 
@@ -2905,11 +2232,11 @@ contains
 
 #ifdef DEBUG
    ! air molecules concentrations, #molecules/cm-3
-   allocate(conc_air(i1:i2,j1:j2,k1:km), __STAT__)
+   allocate(conc_air(i1:i2,j1:j2,k1:km), _STAT)
    conc_air = 1.0e-6 * (N_avog/mw_air) * density_air
 
 
-   call write_parallel('[ DEBUG ]   ' // trim(Iam) // ': inputs to gas phase chemistry')
+   call write_parallel('[ DEBUG ]   ' // 'gas_chemistry: inputs to gas phase chemistry')
 
    call write_parallel('[ DEBUG ]   ' // 'volume mixing ratios:')
    call MAPL_MaxMin('OH    : ', q_OH(:,:,km))
@@ -3004,7 +2331,7 @@ contains
                        STATUS = ESMF_SUCCESS
                    end if
 
-                   VERIFY_(STATUS)
+                   _VERIFY(STATUS)
 
                    time = RSTATE(1)
                end do KPP_TIME_INTEGRATE
@@ -3037,7 +2364,7 @@ contains
 
 
 #ifdef DEBUG
-   call write_parallel('[ DEBUG ]   ' // trim(Iam) // ': fields after gas phase chemistry')
+   call write_parallel('[ DEBUG ]   ' // 'gas_chemistry: fields after gas phase chemistry')
 
    call write_parallel('[ DEBUG ]   ' // 'volume mixing ratios:')
    call MAPL_MaxMin('OH    : ', q_OH(:,:,km))
@@ -3058,7 +2385,7 @@ contains
    call MAPL_MaxMin('H2SO4 : ', q_H2SO4(:,:,km) * conc_air(:,:,km))
    call MAPL_MaxMin('NH3   : ', q_NH3(:,:,km)   * conc_air(:,:,km))
 
-   deallocate(conc_air, __STAT__)
+   deallocate(conc_air, _STAT)
 #endif
 
    where (q_DMS   < 0.0) q_DMS   = tiny(0.0)
@@ -3067,7 +2394,7 @@ contains
    where (q_H2SO4 < 0.0) q_H2SO4 = tiny(0.0)
    where (q_NH3   < 0.0) q_NH3   = tiny(0.0)
 
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
 
  end subroutine gas_chemistry
 
@@ -3132,7 +2459,6 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('aqu_chemistry_fast')
 
    ! parameters
    real, parameter :: T_freeze = 258.0            ! freezing point of supercooled cloud water, K
@@ -3228,7 +2554,7 @@ contains
        end do
    end do
 
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
 
  end subroutine aqu_chemistry_fast
 
@@ -3289,7 +2615,6 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('aqu_chemistry')
 
    ! parameters
    real, parameter :: atm = 1.01325e5             ! one atmosphere (pressure), Pa
@@ -3433,7 +2758,7 @@ contains
    where (q_SO2   < 0.0) q_SO2   = tiny(0.0)
    where (q_NH3   < 0.0) q_NH3   = tiny(0.0)
 
-   RETURN_(ESMF_SUCCESS)
+   _RETURN(_SUCCESS)
 
    contains
 
@@ -3556,7 +2881,7 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                              __Iam__('ocs_chemistry')
+                              integer :: status
 
    ! parameters
 
@@ -3602,15 +2927,15 @@ contains
    j1 = lbound(density_air, dim=2); j2 = ubound(density_air, dim=2)
    k1 = lbound(density_air, dim=3); km = ubound(density_air, dim=3)
 
-   allocate(prod_SO2(i1:i2,j1:j2,k1:km), __STAT__)
-   allocate(prod_SO2_OH(i1:i2,j1:j2,k1:km), __STAT__)
-   allocate(prod_SO2_O3p(i1:i2,j1:j2,k1:km), __STAT__)
-   allocate(prod_SO2_jOCS(i1:i2,j1:j2,k1:km), __STAT__)
+   allocate(prod_SO2(i1:i2,j1:j2,k1:km), _STAT)
+   allocate(prod_SO2_OH(i1:i2,j1:j2,k1:km), _STAT)
+   allocate(prod_SO2_O3p(i1:i2,j1:j2,k1:km), _STAT)
+   allocate(prod_SO2_jOCS(i1:i2,j1:j2,k1:km), _STAT)
 
-   allocate(loss_ocs(i1:i2,j1:j2,k1:km), __STAT__)
-   allocate(loss_ocs_OH(i1:i2,j1:j2,k1:km), __STAT__)
-   allocate(loss_ocs_O3p(i1:i2,j1:j2,k1:km), __STAT__)
-   allocate(loss_ocs_jOCS(i1:i2,j1:j2,k1:km), __STAT__)
+   allocate(loss_ocs(i1:i2,j1:j2,k1:km), _STAT)
+   allocate(loss_ocs_OH(i1:i2,j1:j2,k1:km), _STAT)
+   allocate(loss_ocs_O3p(i1:i2,j1:j2,k1:km), _STAT)
+   allocate(loss_ocs_jOCS(i1:i2,j1:j2,k1:km), _STAT)
 
    prod_SO2      = 0.0
    prod_SO2_OH   = 0.0
@@ -3677,15 +3002,15 @@ contains
      lOCS_jOCS     = loss_ocs_jOCS
 
 
-     deallocate(prod_SO2,      __STAT__)
-     deallocate(prod_SO2_OH,   __STAT__)
-     deallocate(prod_SO2_O3p,  __STAT__)
-     deallocate(prod_SO2_jOCS, __STAT__)
+     deallocate(prod_SO2,      _STAT)
+     deallocate(prod_SO2_OH,   _STAT)
+     deallocate(prod_SO2_O3p,  _STAT)
+     deallocate(prod_SO2_jOCS, _STAT)
 
-     deallocate(loss_ocs,      __STAT__)
-     deallocate(loss_ocs_OH,   __STAT__)
-     deallocate(loss_ocs_O3p,  __STAT__)
-     deallocate(loss_ocs_jOCS, __STAT__)
+     deallocate(loss_ocs,      _STAT)
+     deallocate(loss_ocs_OH,   _STAT)
+     deallocate(loss_ocs_O3p,  _STAT)
+     deallocate(loss_ocs_jOCS, _STAT)
 
  end subroutine ocs_chemistry
 
@@ -3867,4 +3192,19 @@ contains
  end function day_of_year
 
 
+ subroutine zero_based_edges_3d(X)
+   real, pointer, intent(inout) :: X(:,:,:)
+   if (associated(X)) X(1:,1:,0:) => X
+ end subroutine zero_based_edges_3d
+
+
  end module ACHEM_GridCompMod
+
+! External entry point with a unique name, for MAPL3's dynamic loading (as GWD_SetServices)
+subroutine ACHEM_SetServices(gc, rc)
+   use ESMF
+   use ACHEM_GridCompMod, only: mySetservices => SetServices
+   type(ESMF_GridComp) :: gc
+   integer, intent(out) :: rc
+   call mySetservices(gc, rc=rc)
+end subroutine ACHEM_SetServices

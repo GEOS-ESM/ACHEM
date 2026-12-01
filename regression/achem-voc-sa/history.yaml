@@ -1,0 +1,23 @@
+# Activates (requests) the ACHEM exports the MAPL2 run had allocated: those in
+# the MAPL2 export capture (GOCART2G imports them), less VOC and VOCbiob, which
+# are internals (always active). A collection that never writes (start after
+# the cap stop) still connects its fields. No geom/vertical_grid: native grid.
+mapl:
+  setServices:
+    sharedObj: libMAPL.history
+
+active_collections:
+  - achem
+
+time_specs:
+  never: &never
+    frequency: PT450S
+    start: "3000-01-01T00:00:00"
+
+collections:
+  achem:
+    template: "%c.%y4%m2%d2_%h2%n2z.nc4"
+    time_spec: *never
+    var_list:
+      pSOA_ANTHRO_VOC: {source: ACHEM.pSOA_ANTHRO_VOC}
+      pSOA_BIOB_VOC:   {source: ACHEM.pSOA_BIOB_VOC}

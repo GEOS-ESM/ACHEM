@@ -1,5 +1,4 @@
-#include "MAPL_Exceptions.h"
-#include "MAPL_Generic.h"
+#include "MAPL.h"
 
 
 !-------------------------------------------------------------------------

@@ -1,5 +1,4 @@
-#include "MAPL_Exceptions.h"
-#include "MAPL_Generic.h"
+#include "MAPL.h"
 
 
 !-------------------------------------------------------------------------
@@ -114,7 +113,6 @@
 !EOP
 !-------------------------------------------------------------------------
 
-                   __Iam__('NH3_emissions')
 
    ! local 
    real    :: f
@@ -224,7 +222,7 @@
 !EOP
 !-------------------------------------------------------------------------
 
-                   __Iam__('SO2_Emissions')
+                   integer :: status
 
    ! local 
    real               :: f
@@ -274,8 +272,8 @@
    z_crs_bot = max(3e-3, aviation_layers(3))
    z_crs_top = max(4e-3, aviation_layers(4))
 
-   allocate(emiss_aviation_layer(i1:i2,j1:j2,km), __STAT__)
-   allocate(emiss_aviation(i1:i2,j1:j2,km),       __STAT__)
+   allocate(emiss_aviation_layer(i1:i2,j1:j2,km), _STAT)
+   allocate(emiss_aviation(i1:i2,j1:j2,km),       _STAT)
 
    emiss_aviation_layer = 0.0
    emiss_aviation       = 0.0
@@ -289,13 +287,13 @@
    call distribute_aviation_emissions(delp, rho_air, z_crs_bot, z_crs_top, emiss_aircraft_crs, emiss_aviation_layer, i1, i2, j1, j2, km)
    emiss_aviation = emiss_aviation + emiss_aviation_layer
 
-   deallocate(emiss_aviation_layer, __STAT__)
+   deallocate(emiss_aviation_layer, _STAT)
 
    q(:,:,:) = q(:,:,:)  + f * emiss_aviation(:,:,:) / delp(:,:,:)
 
    ! volcanic emissions
    ! Point source volcanos (loop over each volcano)
-   allocate(z0(i1:i2,j1:j2), __STAT__)
+   allocate(z0(i1:i2,j1:j2), _STAT)
    z0 = zle(:,:,km)
 
    emiss_volcanic_expl = 0.0
@@ -390,8 +388,8 @@
                 sum(emiss_aviation, dim=3))
 
 
-   deallocate(emiss_aviation, __STAT__)
-   deallocate(z0,             __STAT__)
+   deallocate(emiss_aviation, _STAT)
+   deallocate(z0,             _STAT)
 
 contains
 
@@ -539,7 +537,6 @@ contains
 !-------------------------------------------------------------------------
 
 
-                     __Iam__('DMS_Emissions')
 
    ! local
    real    :: f
@@ -712,7 +709,6 @@ contains
 !EOP
 !-------------------------------------------------------------------------
 
-                   __Iam__('SOAG_emissions')
 
    ! local 
    real    :: f
@@ -785,7 +781,7 @@ contains
 !  07Oct2016  M.S. Johnson/P.R. Colarco
 !
 !-------------------------------------------------------------------------
-                     __Iam__('VOC_emissions')
+                     integer :: status
 
    ! local variables
    real                                  :: f
@@ -800,14 +796,14 @@ contains
    
    ! The scaling here results in a change in the volume mixing ratio of VOC
    f =  (mw_air / voc_MW) * g_earth * cdt
-   allocate(dvoc(i1:i2,j1:j2), __STAT__)
+   allocate(dvoc(i1:i2,j1:j2), _STAT)
    ! Anthropogenic + Biofuel
    dvoc = f * (co_bf_voc + co_fs_voc) * voc_AnthroFactor / delp(:,:,km)
    q(:,:,km) = q(:,:,km) + dvoc
    ! Biomass burning
    dvoc = f *  co_biomass_voc * voc_BiomassBurnFactor / delp(:,:,km)
    qb(:,:,km) = qb(:,:,km) + dvoc
-   deallocate(dvoc, __STAT__)
+   deallocate(dvoc, _STAT)
    
    end subroutine VOC_Emissions
 !
